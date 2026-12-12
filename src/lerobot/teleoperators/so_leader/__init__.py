@@ -21,3 +21,4 @@ from .config_so_leader import (
     SOLeaderTeleopConfig,
 )
 from .so_leader import SO100Leader, SO101Leader, SOLeader
+from .so102_leader import SO102Leader, SO102LeaderTeleopConfig

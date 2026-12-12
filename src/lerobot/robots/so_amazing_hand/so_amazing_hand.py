@@ -14,10 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import logging
 
 import numpy as np
-from rustypot import Scs0009PyController
 
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.motors import Motor, MotorNormMode
@@ -29,6 +29,12 @@ from lerobot.robots.so_follower import SOFollower
 from .config_so_amazing_hand import SO101AmazingHandFollowerConfig
 
 logger = logging.getLogger(__name__)
+
+# rustypot controller (module, class) for each `hand_servo_family`.
+HAND_CONTROLLER_CLASSES = {
+    "scs": ("rustypot", "Scs0009PyController"),
+    "sts": ("rustypot", "Sts3215PyController"),
+}
 
 
 class SO101AmazingHandFollower(SOFollower):
@@ -53,13 +59,7 @@ class SO101AmazingHandFollower(SOFollower):
         norm_mode_body = MotorNormMode.DEGREES if config.use_degrees else MotorNormMode.RANGE_M100_100
         self.bus = FeetechMotorsBus(
             port=self.config.port,
-            motors={
-                "shoulder_pan": Motor(1, "sts3215", norm_mode_body),
-                "shoulder_lift": Motor(2, "sts3215", norm_mode_body),
-                "elbow_flex": Motor(3, "sts3215", norm_mode_body),
-                "wrist_flex": Motor(4, "sts3215", norm_mode_body),
-                "wrist_roll": Motor(5, "sts3215", norm_mode_body),
-            },
+            motors=self._arm_motors(norm_mode_body),
             calibration=self.calibration,
         )
         self.cameras = make_cameras_from_configs(config.cameras)
@@ -68,16 +68,42 @@ class SO101AmazingHandFollower(SOFollower):
         self.OpenAngles = list(config.hand_open_angles)
         self.CloseAngles = list(config.hand_close_angles)
         self.CloseSpeeds = list(config.hand_close_speeds)
-        self.MaxSpeed = 7
-        self.hand = Scs0009PyController(
-            serial_port=config.hand_port,
-            baudrate=1_000_000,
-            timeout=0.5,
-        )
+        self.MaxSpeed = config.hand_max_speed
+        self.hand = self._make_hand_controller()
         self.hand_state = "open"
         self._hand_torque_enabled = False
         # Last gripper command received, used for proportional control and observation.
         self._last_gripper_cmd = self.config.gripper_open_pos
+
+    def _arm_motors(self, norm_mode_body: MotorNormMode) -> dict[str, Motor]:
+        """Motors of the arm bus: the 5 joints, without the original gripper servo #6."""
+        return {
+            "shoulder_pan": Motor(1, "sts3215", norm_mode_body),
+            "shoulder_lift": Motor(2, "sts3215", norm_mode_body),
+            "elbow_flex": Motor(3, "sts3215", norm_mode_body),
+            "wrist_flex": Motor(4, "sts3215", norm_mode_body),
+            "wrist_roll": Motor(5, "sts3215", norm_mode_body),
+        }
+
+    def _make_hand_controller(self):
+        """Open the hand bus with the rustypot controller matching `hand_servo_family`."""
+        if self.config.hand_servo_family not in HAND_CONTROLLER_CLASSES:
+            raise ValueError(
+                f"Unknown hand_servo_family '{self.config.hand_servo_family}'. "
+                f"Expected one of {sorted(HAND_CONTROLLER_CLASSES)}."
+            )
+        module_name, class_name = HAND_CONTROLLER_CLASSES[self.config.hand_servo_family]
+        controller_class = getattr(importlib.import_module(module_name), class_name)
+        return controller_class(
+            serial_port=self.config.hand_port,
+            baudrate=1_000_000,
+            timeout=0.5,
+        )
+
+    def _hand_torque_flags(self, enabled: bool) -> list:
+        """Torque flags for the 8 hand servos, in the type rustypot expects for the hand servo family."""
+        # The STS controller only accepts booleans for the torque flag, the SCS controller integers.
+        return [enabled] * 8 if self.config.hand_servo_family == "sts" else [int(enabled)] * 8
 
     @property
     def _motors_ft(self) -> dict[str, type]:
@@ -92,7 +118,7 @@ class SO101AmazingHandFollower(SOFollower):
         # Enable torque on all 8 AmazingHand servos.
         logger.info(f"{self} enabling AmazingHand torque on {self.config.hand_port}")
         servo_ids = list(range(1, 9))
-        self.hand.sync_write_torque_enable(servo_ids, [1] * 8)
+        self.hand.sync_write_torque_enable(servo_ids, self._hand_torque_flags(True))
         self._hand_torque_enabled = True
 
         # Start with an open hand.
@@ -146,7 +172,7 @@ class SO101AmazingHandFollower(SOFollower):
         if self._hand_torque_enabled:
             try:
                 servo_ids = list(range(1, 9))
-                self.hand.sync_write_torque_enable(servo_ids, [0] * 8)
+                self.hand.sync_write_torque_enable(servo_ids, self._hand_torque_flags(False))
             except Exception as e:
                 logger.warning(f"{self} failed to disable AmazingHand torque: {e}")
             self._hand_torque_enabled = False

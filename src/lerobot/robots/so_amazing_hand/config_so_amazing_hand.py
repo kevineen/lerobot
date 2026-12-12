@@ -67,6 +67,13 @@ class SOAmazingHandFollowerConfig:
     # (binary behavior). Default is True for AmazingHand teleoperation.
     hand_use_proportional_control: bool = True
 
+    # Servo family of the hand bus: "scs" for Feetech SCS0009 (standard AmazingHand), "sts" for Feetech
+    # STS3032 (AmazingHand Enhanced). Selects the rustypot controller used for the hand.
+    hand_servo_family: str = "scs"
+
+    # Goal speed (same unit as `hand_close_speeds`) used when opening the hand.
+    hand_max_speed: int = 7
+
     disable_torque_on_disconnect: bool = True
 
     # `max_relative_target` limits the magnitude of the relative positional target vector for safety purposes.

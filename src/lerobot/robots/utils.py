@@ -60,6 +60,10 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from .so_amazing_hand import SO101AmazingHandFollower
 
         return SO101AmazingHandFollower(config)
+    elif config.type == "so102_amazing_hand":
+        from .so_amazing_hand import SO102AmazingHandFollower
+
+        return SO102AmazingHandFollower(config)
     elif config.type == "reachy2":
         from .reachy2 import Reachy2Robot
 
