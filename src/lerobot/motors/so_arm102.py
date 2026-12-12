@@ -31,11 +31,28 @@ SO102_MOTOR_MODELS = {
     "gripper": "sts3215",
 }
 
+# Wrist flex and wrist roll replaced by STS3250. Only the model numbers differ: the three models
+# share one control table, so a joint declared as "sts3250" behaves like the others.
+SO102_MOTOR_MODELS_WRIST_STS3250 = SO102_MOTOR_MODELS | {"wrist_flex": "sts3250", "wrist_roll": "sts3250"}
 
-def so102_motors(norm_mode_body: MotorNormMode, with_gripper: bool = True) -> dict[str, Motor]:
-    """Motors of a SO-ARM 102 bus: IDs 1-5 are the joints, ID 6 the gripper."""
+SO102_LAYOUTS = {
+    "stock": SO102_MOTOR_MODELS,
+    "wrist_sts3250": SO102_MOTOR_MODELS_WRIST_STS3250,
+}
+
+
+def so102_motors(
+    norm_mode_body: MotorNormMode, with_gripper: bool = True, layout: str = "stock"
+) -> dict[str, Motor]:
+    """Motors of a SO-ARM 102 bus: IDs 1-5 are the joints, ID 6 the gripper.
+
+    `layout` names the servo models on the bus: "stock", or "wrist_sts3250" once wrist_flex and
+    wrist_roll have been replaced by STS3250. A wrong layout fails at connect time.
+    """
+    if layout not in SO102_LAYOUTS:
+        raise ValueError(f"unknown SO-ARM 102 layout {layout!r}; choose one of {', '.join(SO102_LAYOUTS)}")
     return {
         joint: Motor(id_, model, MotorNormMode.RANGE_0_100 if joint == "gripper" else norm_mode_body)
-        for id_, (joint, model) in enumerate(SO102_MOTOR_MODELS.items(), 1)
+        for id_, (joint, model) in enumerate(SO102_LAYOUTS[layout].items(), 1)
         if with_gripper or joint != "gripper"
     }

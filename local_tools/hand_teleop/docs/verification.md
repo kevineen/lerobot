@@ -13,7 +13,7 @@
 | 空きメモリ（計測時） | 約 0.88GB |
 | SD カード | 117GB 中 32% 使用 |
 | Python | フォークの `.venv`（3.10.13） |
-| lerobot | 0.4.4（フォーク `xiehuangbao888/lerobot` の `soarm_amazinghand` ブランチ + ローカル修正） |
+| lerobot | 0.4.4（フォーク `xiehuangbao888/lerobot` の `soarm_amazinghand` ブランチ + ローカルブランチ `so102-amazinghand-local` の SO-102 対応コミット） |
 | torch / numpy | 2.7.1 / 2.2.6 |
 | aiohttp / pyyaml / rustypot | 3.14.5 / 6.0.4 / 1.16.0 |
 | opencv | opencv-python-headless 4.12.0.88 |

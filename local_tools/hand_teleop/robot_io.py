@@ -96,11 +96,13 @@ class ForkSink:
         hand_port: str,
         max_relative_target: float,
         robot_id: str = ROBOT_ID,
+        wrist_layout: str = "stock",
     ):
         self.arm_port = arm_port
         self.hand_port = hand_port
         self.max_relative_target = max_relative_target
         self.robot_id = robot_id
+        self.wrist_layout = wrist_layout
         self.robot = None
 
     def connect(self) -> None:
@@ -114,6 +116,7 @@ class ForkSink:
             hand_port=self.hand_port,
             id=self.robot_id,
             max_relative_target=self.max_relative_target,
+            wrist_layout=self.wrist_layout,
         )
         self.robot = _fingers_class(SO102AmazingHandFollower)(config)
         # Torque stays off while the motors are configured, then the arm holds its pose and the hand opens.
@@ -159,6 +162,7 @@ def make_sink(
     arm_port: str | None = None,
     hand_port: str | None = None,
     robot_id: str = ROBOT_ID,
+    wrist_layout: str = "stock",
 ) -> "NullSink | ForkSink":
     if kind == "none":
         return NullSink(max_step)
@@ -166,5 +170,5 @@ def make_sink(
         missing = [name for name, value in (("--arm-port", arm_port), ("--hand-port", hand_port)) if not value]
         if missing:
             raise SystemExit(f"--robot so102_amazing_hand needs {' and '.join(missing)}")
-        return ForkSink(arm_port, hand_port, max_step, robot_id)
+        return ForkSink(arm_port, hand_port, max_step, robot_id, wrist_layout)
     raise SystemExit(f"Unknown --robot {kind!r}")

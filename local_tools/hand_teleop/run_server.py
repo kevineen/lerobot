@@ -28,12 +28,12 @@ from datetime import datetime
 from pathlib import Path
 
 import yaml
-from lerobot.utils.robot_utils import precise_sleep
-
 from landmark_server import LandmarkServer
 from mapping import ARM_JOINTS, FINGERS, ArmConfig, ArmDeltaMapper, FingerSmoother
-from robot_io import make_sink
+from robot_io import ROBOT_ID, make_sink
 from teleop import CONTROLS, HandTeleop
+
+from lerobot.utils.robot_utils import precise_sleep
 
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "web"
@@ -150,7 +150,9 @@ class TeleopRunner:
         self.fps = args.fps
         self.duration = args.duration
         self.real_robot = args.robot != "none"
-        self.sink = make_sink(args.robot, args.max_relative_target, args.arm_port, args.hand_port)
+        self.sink = make_sink(
+            args.robot, args.max_relative_target, args.arm_port, args.hand_port, args.robot_id, args.wrist_layout
+        )
         self.teleop = HandTeleop(
             self.sink,
             ArmDeltaMapper(config["arm"]),
@@ -288,6 +290,17 @@ def parse_args(argv=None):
     ap.add_argument("--control", choices=CONTROLS, default="hand", help="what follows the hand (default: hand)")
     ap.add_argument("--arm-port", help="serial port of the SO-102 arm (by-id path)")
     ap.add_argument("--hand-port", help="serial port of the AmazingHand (by-id path)")
+    ap.add_argument(
+        "--wrist-layout",
+        choices=["stock", "wrist_sts3250"],
+        default="stock",
+        help="servo models on the arm bus: wrist_sts3250 once servos 4 and 5 are STS3250 (default stock)",
+    )
+    ap.add_argument(
+        "--robot-id",
+        default=ROBOT_ID,
+        help="robot id, i.e. the calibration file to use (a swapped arm has its own calibration)",
+    )
     ap.add_argument(
         "--max-relative-target", type=float, default=2.0,
         help="max arm joint step per tick (dry run: units, real robot: lerobot max_relative_target; default 2)",

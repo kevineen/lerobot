@@ -88,7 +88,24 @@ GitHub の README（`stable` ブランチ、2026-12-12 取得）による内容:
 - `https://github.com/NVIDIA/IsaacTeleop` は `NVIDIA/IsaacCapture` へリダイレクトされます（GitHub API で確認。説明は "Shared capture infrastructure for teleoperation and egocentric data"、Apache-2.0）。ラボの `docs/00` · `docs/07` · `docs/08` は旧名のままです。旧 URL は転送されるのでリンクは壊れていません。パッケージ名 `isaacteleop` や手順への影響は調べていません
 - `pypi` の mediapipe 最新は 1.4.0 です。`pc/requirements.txt` は `>=0.10.21,<1.0` に固定しています。1.x はこの Pi では起動に `libEGL.so.1` が必要でした
 
-## 7. 出典
+## 7. 商用利用での確認（2026-12-12）
+
+共有された報告書（Quest 3 + ハンドトラッキング → ACT → HIL-SERL の商用構成）を一次情報と照合した結果のうち、ライセンスと実装に関するもの。ID は so101-lab の `docs/reports/references.md`。
+
+| 項目 | 確認できたこと | 商用での意味 |
+|---|---|---|
+| LeRobot（R-CODE-LEROBOT） | Apache-2.0。HIL-SERL のドキュメントは `main` にだけある（R-DOC-LEROBOT-HILSERL） | コードは使える。ACT からの重みのウォームスタートは無い |
+| SO-102 の LeRobot 対応（R-CODE-SOARM102-LEROBOT-PLUGIN） | Robonine 製の α版プラグイン。`lerobot==0.6.1` に固定。Apache-2.0 | ラボのフォークと公式プラグインのどちらで行くか決める必要がある |
+| SO-ARM102 の資産（R-DOC-SOARM102-SPEC · R-ASSET-SOARM102-MJCF） | CAD は CERN-OHL-P-2.0、URDF / MJCF は CC-BY-4.0、ソフトウェアは Apache-2.0 | 改変した CAD 部品を配布するなら同じライセンスで公開。シミュレーション資産は帰属表示 |
+| Isaac Lab（R-CODE-ISAAC-LAB） | BSD-3-Clause。動かすには Isaac Sim の EULA | 報告書の「Apache-2.0」は誤り |
+| GR00T N1.7（R-MODEL-GR00T） | コード Apache-2.0、重みは NVIDIA Open Model License。README に商用可の明記あり | N1 / N1.5 の重みは非商用。使う前にライセンス本文を確認 |
+| MANO 系の手の推定（R-LIC-MANO · R-CODE-HAMER） | MANO のモデルは研究目的のみ。HaMeR のコードは MIT でも MANO が必須 | 商用にはそのまま使えない。AmazingHand 公式の MediaPipe 方式（Apache-2.0）は使える |
+| Vuer · dex-retargeting（R-CODE-VUER · R-CODE-DEX-RETARGETING） | どちらも MIT。dex-retargeting に AmazingHand の設定は無い | Quest 3 のブラウザ (WebXR) 経由なら Meta SDK の同梱を避けられる見込み（要法務確認） |
+| ホビーサーボ | 過負荷保護や停電でトルクが切れ、腕が落ちる | 製品には別の安全策が要る |
+
+報告書の「RCSV の論文」は存在しない（業者ブログの試算）。ラボ全体の監査は so101-lab の T-P2-16。
+
+## 8. 出典
 
 | 出典 | 使った内容 | ライセンス |
 |---|---|---|

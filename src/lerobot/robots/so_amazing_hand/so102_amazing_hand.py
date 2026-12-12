@@ -17,7 +17,7 @@
 from dataclasses import dataclass, field
 
 from lerobot.motors import Motor, MotorNormMode
-from lerobot.motors.so_arm102 import so102_motors
+from lerobot.motors.so_arm102 import SO102_LAYOUTS, so102_motors
 
 from ..config import RobotConfig
 from .config_so_amazing_hand import SO101AmazingHandFollowerConfig
@@ -46,6 +46,17 @@ class SO102AmazingHandFollowerConfig(SO101AmazingHandFollowerConfig):
         default_factory=lambda: [80.0, -80.0, 80.0, -80.0, 80.0, -80.0, 70.0, -70.0]
     )
 
+    # Servo models of the arm bus: "stock", or "wrist_sts3250" once servos 4 and 5 are STS3250.
+    # The swapped arm needs its own calibration: give it its own `id` too.
+    wrist_layout: str = "stock"
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.wrist_layout not in SO102_LAYOUTS:
+            raise ValueError(
+                f"Unknown wrist_layout {self.wrist_layout!r}; choose one of {', '.join(SO102_LAYOUTS)}"
+            )
+
 
 class SO102AmazingHandFollower(SO101AmazingHandFollower):
     """SO-ARM 102 follower where the gripper servo #6 is replaced by an AmazingHand Enhanced."""
@@ -54,7 +65,7 @@ class SO102AmazingHandFollower(SO101AmazingHandFollower):
     name = "so102_amazing_hand"
 
     def _arm_motors(self, norm_mode_body: MotorNormMode) -> dict[str, Motor]:
-        return so102_motors(norm_mode_body, with_gripper=False)
+        return so102_motors(norm_mode_body, with_gripper=False, layout=self.config.wrist_layout)
 
     def configure(self) -> None:
         # Hold the arm and the fingers where they are before torque is enabled: after a power cycle the

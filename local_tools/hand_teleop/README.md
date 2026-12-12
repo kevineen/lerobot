@@ -40,7 +40,7 @@ BV100・スマホの録画 ─┘                                   ランドマ
 | `config/default.yaml` | ゲイン・符号・角度範囲。書き換えて再起動すれば反映 |
 | `tools/fake_producer.py` | カメラなしで試すための合成データ |
 | `tools/replay_landmarks.py` | 記録した関節点列を Pi から再送 |
-| `tests/` | `unittest`（72 テスト） |
+| `tests/` | `unittest`（78 テスト） |
 
 ## 1. まずドライランで試す（ロボットなし・何も接続しない）
 
@@ -78,7 +78,16 @@ cd ~/robot/lerobot-soarm-amazinghand
   --robot so102_amazing_hand --control arm_hand --max-relative-target 2 \
   --arm-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91028541-if00 \
   --hand-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B90149675-if00
+
+# ③ 手首のサーボ（4・5 番）を STS3250 に換えたあと。型番の指定と、再キャリブレーション用の別 ID
+.venv/bin/python local_tools/hand_teleop/run_server.py \
+  --robot so102_amazing_hand --control arm_hand --max-relative-target 2 \
+  --wrist-layout wrist_sts3250 --robot-id amazing_hand_follower_wrist3250 \
+  --arm-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91028541-if00 \
+  --hand-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B90149675-if00
 ```
+
+`--wrist-layout`（既定 `stock`）はバス上のサーボの型番の宣言です。換装後も `stock` のままだと接続時に型番が合わず止まります。`--robot-id` はキャリブレーションファイルの名前で、換装した腕は `calibrate_arm.py --id <同じ ID>` で別に作ります。手順は so101-lab の `docs/27_wrist_load_measure.md`。
 
 起動すると:
 
@@ -164,7 +173,7 @@ ENGAGE を押した瞬間の手の位置と腕の角度が基準になります�
 
 ## 6. 確認状況（2026-12-12・トルクなし）
 
-**確認済み**: テスト 72 件 · ドライラン（追従・途切れ保持・手なし保持・ESTOP・不正フレーム排除・producer の排他）· ページの配信 · 記録ファイルのループ再生 · ドライラン時のメモリ約 47MB（実機モードは torch 込みで約 0.4GB）
+**確認済み**: テスト 78 件 · ドライラン（追従・途切れ保持・手なし保持・ESTOP・不正フレーム排除・producer の排他）· ページの配信 · 記録ファイルのループ再生 · ドライラン時のメモリ約 47MB（実機モードは torch 込みで約 0.4GB）
 
 **未確認（ユーザー作業）**: **実機の動作**（指の向き・範囲、腕の符号・ゲイン）· **ブラウザでカメラを使った実際の追跡** · **`pc/producer_py.py` の MediaPipe 部分**（Pi では Python 版 MediaPipe が動きません。PC / thor での確認が必要）
 
