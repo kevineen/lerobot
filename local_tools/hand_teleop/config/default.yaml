@@ -1,0 +1,20 @@
+# ハンドテレオペのマッピング設定。書き換えて run_server.py を再起動すれば反映されます（コード変更は不要）。
+# 使い方と調整手順は ../README.md。
+
+fingers:
+  # 指の「曲がり角」= 180 - (手首・MCP・指先の3点角)。この範囲を 0（開）〜 1（閉）にします（Seeed Wiki と同じ式）。
+  curl_angle_min: 20     # これ以下は完全に開
+  curl_angle_max: 160    # これ以上は完全に閉
+  curl_source: lm        # lm = 正規化ランドマーク（Wiki 準拠）/ world = メートル系の world ランドマーク（送信側が w を付けている場合のみ）
+  smooth_tau_s: 0.08     # 指カールのローパス時定 [s]
+  max_step: 0.12         # 1 制御ティック（30Hz）あたりの指カール最大変化量
+
+arm:
+  # 関節目標 = 基準角度 + sign * gain * (ENGAGE を押した時からの手の動き)
+  # gain の単位は「手の動き 1 あたりの関節単位」（関節は -100〜100）。
+  pan:   {gain: 120, sign: 1, max_delta: 40, deadzone: 0.01}   # 手のひらの左右移動（画像幅の割合）→ shoulder_pan
+  lift:  {gain: 120, sign: 1, max_delta: 30, deadzone: 0.01}   # 手のひらの上下移動（画像高さの割合）→ shoulder_lift
+  reach: {gain: 120, sign: 1, max_delta: 30, deadzone: 0.02}   # 手の大きさの変化（カメラに近い＝大きい）→ elbow_flex
+  pitch: {gain: 0,   sign: 1, max_delta: 20, deadzone: 0.05}   # 手のひらの前後への傾き [rad] → wrist_flex（0 = 無効・実験用）
+  roll:  {gain: 35,  sign: 1, max_delta: 40, deadzone: 0.03}   # 手のひらの回転 [rad] → wrist_roll
+  smooth_tau_s: 0.10    # 関節目標のローパス時定 [s]（0 = なし）

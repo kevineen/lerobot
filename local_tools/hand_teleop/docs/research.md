@@ -1,0 +1,111 @@
+# hand_teleop — 調査メモ
+
+調査日: 2026-12-12 · 出典は末尾の §7。ライセンスは GitHub API と PyPI で照会しました（Seeed Wiki の記事のみ表記なし）。
+
+「確認」は資料や実機で確かめたこと、「評価」はそれに基づく判断で、動かして確かめたものではありません。
+
+## 1. BV100（Blackview AI グラス）
+
+| 項目 | 内容 | 根拠 |
+|---|---|---|
+| 映像 | 8MP（3264×2448）· 動画は 1200P（1920×1080）30fps | レビュー記事（公式ブログも「最大 1200P」と記載） |
+| 録画 | 1 クリップ既定 3 分・最長 12 分 · 連続録画約 40 分（220mAh） | レビュー記事（連続録画は公式ブログも「約 40 分」と記載） |
+| 転送 | Wi-Fi（ファイル転送用）でアプリ「Hey Cyan」経由。内部ストレージ 32GB | レビュー記事 |
+| 充電・接続 | 磁気ピン（pogo pin、Type-C ケーブル）。USB データ接続の記載なし | レビュー記事 |
+| ライブ映像 | ライブプレビュー・RTSP・UVC の記載が **見つからない** | 公式ブログとレビュー記事を検索（"preview" の記載 0 件） |
+
+**評価**: BV100 は「撮って後から転送する」タイプで、PC の Web カメラとしては使えない見込みです。本ツールでは **録画した動画を後から処理するソース** として扱います（ブラウザの「動画ファイル」、または `pc/producer_py.py --source 動画.mp4`）。
+
+**実機で確認すること**（チェックリスト）:
+
+- [ ] Hey Cyan アプリにカメラのライブプレビューがあるか
+- [ ] 磁気ケーブルで PC / Pi につなぐと認識されるか（Pi なら `lsusb`、`dmesg | tail -20`、`lsblk`）→ 充電のみか
+- [ ] 動画ファイルの形式（解像度・fps・コンテナ）と取り出し方法（アプリ経由 / USB）
+- [ ] 1 クリップの長さと連続録画時間が上の表どおりか
+
+ライブプレビューがあれば「スマホ画面を PC の仮想カメラにする」案が次の候補です（未実装）。
+
+## 2. MediaPipe をどこで動かすか
+
+| 場所 | 方法 | 状態 |
+|---|---|---|
+| PC のブラウザ | `web/index.html`。`@mediapipe/tasks-vision@0.10.35`（jsDelivr）+ モデルファイル（Google のストレージ、初回に取得） | ページは配信できた。**カメラでの追跡は未確認**（Pi に画面が無い） |
+| PC / thor の Python | `pc/producer_py.py`。`mp.tasks.vision.HandLandmarker` の VIDEO モード、CPU 既定 | **MediaPipe 部分は未確認**。接続・再送・変換はテスト済み |
+| スマホのブラウザ | 同じページを HTTPS で開く（`getUserMedia` は HTTPS か localhost が必要） | 未確認。Tailscale Serve が候補 |
+| **Pi 4** | Python 版 MediaPipe | **動かない**（下記） |
+| Pi の USB カメラを映像源にする | cameras-only の Web Remote（`:8765/api/stream/<name>`）を `producer_py.py --source <URL>` で読む | 未確認（実装はある） |
+
+Pi 4 で動かなかった事情:
+
+- mediapipe 0.10 系に aarch64 用の wheel が無い（`uv` の表示。Python 3.10 / 3.12 とも）
+- mediapipe 1.4.0 は import できるが、起動時に `libEGL.so.1` が無くて落ちる
+- opencv-contrib-python は `libGL.so.1` が無いと落ちる（Pi はヘッドレス）
+
+これが「Pi では推論せず、関節点だけを受け取る」構成にした理由です。Pi 4 のメモリが 3.7GB・空き 0.9GB 程度で、過去に torch の演算で落ちた前例（so101-lab `F-20261018-03`）もあるため、Pi で推論する案は見送りました。
+
+## 3. 既存の実装との比較
+
+| 実装 | 内容 | 本ツールとの関係 |
+|---|---|---|
+| Seeed Wiki「AmazingHand Quick Start」内の **MediaPipe Hand Tracking Demo** | ブラウザの HandLandmarker（`@mediapipe/tasks-vision@latest`、GPU、1 手）が関節点を出し、ブラウザが指の角度（親指は IP、小指は除外）を求めて `ws://127.0.0.1:8765` に送る。Python 側が 20〜160° を開閉のオフセットに変換 | **土台**。指の角度式と 20〜160° の範囲はここから。ポートは Web Remote と衝突するため 8790 に変更。腕・安全策・縦横比の補正を追加。版は `@latest` でなく固定 |
+| Seeed Wiki「SO-Arm with AmazingHand」 | リーダー腕 + AmazingHand のテレオペ | 本ツールの前提となる構成 |
+| AmazingHand 公式 `Demo/HandTracking` | dora + 旧 API `mp.solutions.hands` + MuJoCo / mink の IK | 使わなかった。dora・MuJoCo・Rust が必要で重い。この作業環境では以前 dora のメッセージ形式の不一致で動かなかった（今回は再確認していない） |
+| LeRobot `phone` テレオペレータ | ARKit / WebXR の手の姿勢を使う。カメラ映像は使わない | 今回は対象外。Quest 3 案（§5）では参照価値あり |
+
+## 4. Project SuperDex（Meta）— 今ある実機のハンドを動かす用途には使えない
+
+GitHub の README（`stable` ブランチ、2026-12-12 取得）による内容:
+
+| 項目 | README の記載 |
+|---|---|
+| 位置づけ | 「統合シミュレーションプラットフォーム」。物理エンジン、ロボティクス SDK、レコーダー、オーサリング用スタジオ、RL ラボ（early preview、Gymnasium 形式の API） |
+| Teleop | Unreal Engine 5 のプラグイン。「virtual/physical teleoperation とデータ収集」。Quest 3 上で単体で動く版は実験的で、README の文言は「scalable **virtual** teleop」 |
+| 動作環境 | Python 部: Linux (x86_64) / Windows (x86_64) / macOS (ARM)、CPython 3.12 以上。Teleop: **Unreal Engine 5.5 on Windows (x86_64)**。Quest 単体版は UE 5.8 |
+| ライセンス | 自前のコードは Apache-2.0。アセットと文書は CC-BY-4.0（GitHub API でも Apache-2.0 を確認） |
+| 無いもの | README に `hand tracking` / `real robot` / `hardware` / `dataset` の語は無い。実機ロボットをつなぐ手順やインターフェースの記載も無い |
+
+**評価**: 今ある実機の AmazingHand（Feetech サーボ、シリアル）を動かす道具としては使う道が README の範囲では示されていません。目的がシミュレータ内のデクスタラスハンドの研究・データ収集なら候補になりますが、Windows x86_64 と Unreal Engine が必要です。今回は使わない、という結論です。
+
+## 5. Quest 3 のハンドトラッキングに置き換える道（評価）
+
+**分かっていること**
+
+- ラボには既にコントローラー方式のブリッジがある: `so101-lab/bridges/isaacteleop_to_so101/`。Quest → CloudXR → メインPC の Isaac Teleop → `ws://<Pi>:8870/teleop` → SO-101。契約は `ee_pose` + `gripper`（`docs/09`）。**ハンドトラッキングのコードは無い**
+- NVIDIA Isaac Teleop はハンドトラッキングに対応している（パッケージ `isaacteleop[cloudxr,retargeters-lite]`。`retargeters`（dex-retargeting）は x86_64 のみ）。ただし上流 LeRobot の例が実装しているのは XR コントローラー + リーダー腕のみ（`lerobot/docs/source/isaac_teleop.mdx`）
+- 本ツールの Pi 側は「`lm` フレームを WebSocket で送るもの」なら何でも受け付ける（`docs/design.md` §5）
+
+**置き換えの候補**
+
+| 案 | 内容 | 必要な作業 | 未確認点 |
+|---|---|---|---|
+| A | Quest のブラウザで WebXR のハンドトラッキング（25 関節）を読み、21 点に変換して `:8790/ws` に送るページを作る | 変換と送信のページ。HTTPS が必要 | Quest Browser での hand-tracking の有効化方法、関節の対応 |
+| B | メインPC の Isaac Teleop 側でハンドトラッキングを受け、既存ブリッジに指関節を追加する | ブリッジ契約の拡張（`docs/09` の変更） | Isaac Teleop の手の出力形式、今回のリポジトリ改名の影響 |
+
+**進め方の評価**: まず MediaPipe 版を実機で一度動かして、安全策と指の向き・範囲を確かめる方が早いです。Pi 側（状態機械・安全策・`move_fingers`）はそのまま流用でき、送信側だけを差し替えられます。
+
+## 6. 注意（2026-12-12 時点）
+
+- `https://github.com/NVIDIA/IsaacTeleop` は `NVIDIA/IsaacCapture` へリダイレクトされます（GitHub API で確認。説明は "Shared capture infrastructure for teleoperation and egocentric data"、Apache-2.0）。ラボの `docs/00` · `docs/07` · `docs/08` は旧名のままです。旧 URL は転送されるのでリンクは壊れていません。パッケージ名 `isaacteleop` や手順への影響は調べていません
+- `pypi` の mediapipe 最新は 1.4.0 です。`pc/requirements.txt` は `>=0.10.21,<1.0` に固定しています。1.x はこの Pi では起動に `libEGL.so.1` が必要でした
+
+## 7. 出典
+
+| 出典 | 使った内容 | ライセンス |
+|---|---|---|
+| [MediaPipe Hand Landmarker（Google）](https://developers.google.com/edge/mediapipe/solutions/vision/hand_landmarker) | 関節点の定義 | モデル・コード共に Apache-2.0 |
+| [google-ai-edge/mediapipe](https://github.com/google-ai-edge/mediapipe) | Python API | Apache-2.0 |
+| [`@mediapipe/tasks-vision`](https://www.npmjs.com/package/@mediapipe/tasks-vision) 0.10.35 | ブラウザ側 | Apache-2.0 |
+| [AmazingHand Quick Start（Seeed Wiki）](https://wiki.seeedstudio.com/hand_amazinghand) | ハンドの仕様。MediaPipe Hand Tracking Demo（指の角度式、20〜160°） | 記事のライセンス表記なし（**要確認**）。ハンド自体は Code: Apache-2.0 / Mechanical Design: CC BY 4.0 |
+| [SO-Arm with AmazingHand（Seeed Wiki）](https://wiki.seeedstudio.com/soarm_amazinghand_teleop) | リーダー腕とのテレオペ | 記事のライセンス表記なし（**要確認**） |
+| [pollen-robotics/AmazingHand](https://github.com/pollen-robotics/AmazingHand) | 公式デモ `Demo/HandTracking` | Apache-2.0 |
+| [xiehuangbao888/lerobot（`soarm_amazinghand` ブランチ）](https://github.com/xiehuangbao888/lerobot/tree/soarm_amazinghand) | SO-102 + AmazingHand のロボットクラス | Apache-2.0（LeRobot 由来） |
+| [Blackview 公式: BV100](https://store.blackview.hk/blogs/gadgets-news/what-can-bv100-ai-glasses-do) | 製品情報 | 製品情報（N/A） |
+| [Blackview BV100 レビュー（androidtvbox.eu）](https://androidtvbox.eu/blackview-bv100-review-budget-ai-smart-glasses) | 録画・転送・バッテリーの記載 | 記事（N/A） |
+| [facebookresearch/project_superdex](https://github.com/facebookresearch/project_superdex) | §4 | コード Apache-2.0 · アセットと文書 CC-BY-4.0 |
+| [NVIDIA IsaacTeleop → IsaacCapture](https://github.com/NVIDIA/IsaacTeleop) | §5 · §6 | Apache-2.0 |
+| ローカル `~/robot/lerobot/docs/source/isaac_teleop.mdx` · `third_party_robots.mdx` | 上流 LeRobot の Isaac Teleop 対応範囲 | — |
+| ローカル `~/robot/so101-lab/docs/09_bridge_contract.md` · `bridges/isaacteleop_to_so101/README.md` | 既存ブリッジの契約 | so101-lab |
+| [aiohttp](https://pypi.org/project/aiohttp/) 3.14.5 | Pi 側サーバ | Apache-2.0 AND MIT |
+| [websockets](https://pypi.org/project/websockets/) | PC 側 | BSD-3-Clause |
+| [pynput](https://pypi.org/project/pynput/) | PC 側のキー入力 | LGPL-3.0 |
+| [opencv-python](https://pypi.org/project/opencv-python/) | PC 側 | Apache-2.0 |

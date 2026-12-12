@@ -1,0 +1,6 @@
+# PC / thor 側で MediaPipe を動かすときに必要 (Ubuntu: opencv-python-headless でも可)
+mediapipe>=0.10.21,<1.0
+opencv-python
+numpy
+websockets
+pynput

@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>ハンドテレオペ — 映像サイド</title>
+  <style>
+    :root {
+      --bg: #0f1420;
+      --panel: #182034;
+      --line: #2b3652;
+      --text: #e6ebf5;
+      --muted: #93a0bd;
+      --accent: #4c8dff;
+      --ok: #2fbf71;
+      --warn: #f2b705;
+      --bad: #ef476f;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 600; }
+    .chip {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .chip[data-level="ok"] { color: var(--ok); border-color: var(--ok); }
+    .chip[data-level="warn"] { color: var(--warn); border-color: var(--warn); }
+    .chip[data-level="bad"] { color: var(--bad); border-color: var(--bad); }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
+      gap: 12px;
+      padding: 12px;
+      align-items: start;
+    }
+    .video-wrap {
+      position: relative;
+      aspect-ratio: 4 / 3;
+      background: #000;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    #video, #overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    .mirror #video, .mirror #overlay { transform: scaleX(-1); }
+    #banner {
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(10, 14, 24, 0.86);
+      font-size: 13px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      display: none;
+    }
+    #banner[data-level="warn"] { display: block; border: 1px solid var(--warn); }
+    #banner[data-level="bad"] { display: block; border: 1px solid var(--bad); }
+    #banner[data-level="info"] { display: block; border: 1px solid var(--line); }
+    .panel { display: flex; flex-direction: column; gap: 10px; }
+    .box {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .box h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button, select {
+      font: inherit;
+      color: var(--text);
+      background: #232d47;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: default; }
+    #engage {
+      flex: 1;
+      min-height: 84px;
+      font-size: 20px;
+      font-weight: 700;
+      background: #27406f;
+      border-color: var(--accent);
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #engage.on { background: var(--ok); border-color: var(--ok); color: #06210f; }
+    #stop { min-height: 84px; background: #4a1b2a; border-color: var(--bad); font-weight: 700; }
+    .bars { display: grid; gap: 6px; }
+    .bar { display: grid; grid-template-columns: 52px 1fr 42px; gap: 8px; align-items: center; font-size: 13px; }
+    .track { height: 10px; background: #0b101c; border-radius: 5px; overflow: hidden; }
+    .fill { height: 100%; width: 0; background: var(--accent); }
+    .center .fill { position: relative; left: 50%; background: var(--accent); }
+    .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; font-size: 13px; }
+    .kv span:nth-child(odd) { color: var(--muted); }
+    footer { padding: 8px 14px 14px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
+    @media (max-width: 760px) {
+      main { grid-template-columns: 1fr; }
+      .video-wrap { aspect-ratio: 4 / 3; }
+      #engage, #stop { min-height: 96px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ハンドテレオペ</h1>
+    <span class="chip" id="chip-ws">サーバ: 切断</span>
+    <span class="chip" id="chip-model">モデル: 読み込み中</span>
+    <span class="chip" id="chip-source">映像: なし</span>
+    <span class="chip" id="chip-state">状態: -</span>
+  </header>
+
+  <main>
+    <div class="video-wrap mirror" id="video-wrap">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="overlay"></canvas>
+      <div id="banner"></div>
+    </div>
+
+    <div class="panel">
+      <div class="box">
+        <h2>映像ソース</h2>
+        <div class="row">
+          <button id="btn-camera">カメラで開始</button>
+          <button id="btn-file">動画ファイル</button>
+          <input type="file" id="file-input" accept="video/*" hidden>
+          <select id="speed" hidden>
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+          </select>
+          <button id="btn-play" hidden>一時停止</button>
+          <label class="chip"><input type="checkbox" id="mirror" checked> 左右反転</label>
+        </div>
+      </div>
+
+      <div class="box">
+        <h2>操作</h2>
+        <div class="row">
+          <button id="engage" disabled>長押しで追従</button>
+          <button id="stop">停止</button>
+        </div>
+      </div>
+
+      <div class="box">
+        <h2>指（0 = 開、1 = 閉）</h2>
+        <div class="bars" id="fingers"></div>
+      </div>
+
+      <div class="box">
+        <h2>腕（-100 〜 100）</h2>
+        <div class="bars" id="arm"></div>
+      </div>
+
+      <div class="box">
+        <h2>状態</h2>
+        <div class="kv">
+          <span>ランドマーク</span><span id="info-lm">-</span>
+          <span>検出した手</span><span id="info-hand">-</span>
+          <span>映像の経過</span><span id="info-age">-</span>
+          <span>制御モード</span><span id="info-control">-</span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    Space 長押し = 追従 / T = 切替 / Esc または S = 停止。ロボットは長押ししている間だけ動きます。
+    映像はこの端末で処理され、Pi には手の関節点だけを送ります。
+  </footer>
+
+  <script type="module" src="/web/app.js"></script>
+</body>
+</html>
