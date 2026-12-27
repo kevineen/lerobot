@@ -5,7 +5,7 @@
 | [../README.md](../README.md) | 使い方（起動コマンド・映像ソース・調整） |
 | 本文 | 仕組み（構成、状態遷移、メッセージ形式、マッピング、安全策） |
 | [verification.md](verification.md) | 確認できていること・できていないことと、再現コマンド |
-| [research.md](research.md) | 調査メモ（BV100、MediaPipe、SuperDex、Quest 3） |
+| [research.md](research.md) | 調査メモ（BV100、MediaPipe、SuperDex、Quest 3、入力方式の商用比較） |
 
 ラボ側の手順書と独占ルールは `~/robot/so101-lab/docs/26_hand_tracking_teleop.md` にあります。実行コマンドはそちらと README が正で、本文は仕組みの説明だけを担います。
 
@@ -13,8 +13,8 @@
 
 | 項目 | 内容 |
 |---|---|
-| やること | カメラに映した手の 21 関節点から、指 4 本（AmazingHand）と腕 5 軸（SO-102）の目標を作る |
-| やらないこと | 腕の位置 IK（手の空間位置に腕先端を合わせる）、指の開閉（外転・内転）、録画（`lerobot-record`）との接続 |
+| やること | カメラに映した手の 21 関節点、または Quest 3 が測った手の 25 関節から、指 4 本（AmazingHand）と腕 5 軸（SO-102）の目標を作る |
+| やらないこと | 腕の位置 IK（手の空間位置に腕先端を合わせる）、指の開閉（外転・内転）、録画（`lerobot-record`）との接続、VR 内への描画（AR のパススルーで実機を見る）、Meta SDK の利用 |
 | 変更しないもの | フォークの `src/`、`~/robot/lerobot`、`AmazingHand/`。このツールは `local_tools/hand_teleop/` だけで完結する |
 
 土台は Seeed Wiki の「MediaPipe Hand Tracking Demo」（指だけ）です。そこに腕の操作と安全策を足しました。
@@ -22,30 +22,36 @@
 ## 2. 構成
 
 ```text
-映像ソース                MediaPipe の実行場所                 Pi 4（ポート 8790）                     実機
+入力                      認識・変換の場所                      Pi 4（ポート 8790）                     実機
 PC の Web カメラ   ─┐
 PC/thor のカメラ    ├─ web/index.html （ブラウザ）  ─┐
 スマホの録画        │                                 ├─ WebSocket ─→ landmark_server.py ─┐
 BV100 の録画       └─ pc/producer_py.py （Python） ─┘   関節点 (wire.py)                   ├→ teleop.py ─→ robot_io.py ─→ SO-102 腕
-                                                    （Pi に MediaPipe は不要）             ┘   30Hz         mapping.py     AmazingHand
+Quest 3 のブラウザ ─── web/xr.html （WebXR）────────┘   （Quest は xr.py が 21 点へ変換）    ┘   30Hz         mapping.py     AmazingHand
+                                                    （Pi に MediaPipe は不要）
 ```
 
-Pi は映像を見ません。送られてきた関節点（ランドマーク）だけを扱うので、Pi に MediaPipe を入れなくてすみます（Pi では動かない事情は [research.md](research.md) §2）。
+Pi は映像を見ません。送られてきた関節点（ランドマーク）だけを扱うので、Pi に MediaPipe を入れなくてすみます（Pi では動かない事情は [research.md](research.md) §2）。Quest 3 のときも同じです。ページは測った関節を送るだけで、Pi が 21 点へ変えます。
 
 | ファイル | 役割 | 外部依存 |
 |---|---|---|
-| `run_server.py` | 本体。制御ループ（30Hz）、コンソール、CSV ログ、ESTOP | aiohttp · pyyaml · `lerobot.utils.robot_utils.precise_sleep` |
+| `run_server.py` | 本体。制御ループ（30Hz）、コンソール、CSV ログ、ESTOP。HTTPS で出すときは `--tls-cert` / `--tls-key` | aiohttp · pyyaml · `lerobot.utils.robot_utils.precise_sleep` |
 | `landmark_server.py` | Web / WebSocket サーバ。最新フレームを 1 つだけ保持 | aiohttp |
 | `wire.py` | メッセージ形式。送受信の両側がこれに合わせる | numpy |
+| `xr.py` | Quest の WebXR 関節（25 個）を 21 点へ変換し、デッドマンスイッチ（もう一方の手のグー）を判定する（純関数） | numpy |
 | `teleop.py` | 状態機械。1 ティックごとに「追従するか、保持するか」を決める | numpy |
 | `mapping.py` | 関節点 → 指カール・手のひら特徴 → 関節目標（純関数） | numpy |
 | `robot_io.py` | ロボット接続。`none`（ドライラン）/ `so102_amazing_hand`（実機） | 実機モードのみ lerobot |
-| `synth.py` | テスト用の合成ランドマーク | numpy |
+| `synth.py` | テスト用の合成ランドマーク（MediaPipe 形式と WebXR 形式） | numpy |
 | `web/index.html` `web/app.js` | ブラウザ側の送信側。MediaPipe はブラウザで動く | `@mediapipe/tasks-vision`（CDN） |
+| `web/xr.html` `web/xr.js` | Quest 3 のブラウザで開く送信側。WebXR の関節と頭の姿勢を送るだけ | なし（Web 標準の API のみ） |
 | `pc/producer_py.py` | PC / thor 用の送信側 | mediapipe · opencv · websockets · pynput |
 | `tools/fake_producer.py` | カメラなしで試すための合成データ | aiohttp |
+| `tools/fake_xr_producer.py` | Quest なしで試すための合成 WebXR 関節 | aiohttp |
+| `tools/make_tls_cert.py` | Quest 用の自己署名証明書を `~/.config/hand_teleop/tls/` に作る | openssl |
 | `tools/replay_landmarks.py` | 記録した関節点列を Pi から再送 | aiohttp |
 | `config/default.yaml` | ゲイン・符号・角度範囲 | — |
+| `config/quest.yaml` | Quest 用。`curl_source: world` と `quest:`（スイッチと仮想カメラの設定） | — |
 
 **torch と lerobot を読み込むのは実機モードだけ**です。`run_server.py` は起動時に `lerobot.utils.robot_utils` だけを import し、実機クラスと torch は `--robot so102_amazing_hand` の `ForkSink.connect()` で初めて読み込みます。ドライランのメモリは約 47MB です。
 
@@ -84,6 +90,8 @@ Pi は映像を見ません。送られてきた関節点（ランドマーク�
 
 `engaged` 以外では腕の基準を捨てます。次に `engaged` になった瞬間に、その時の手の位置とロボットの現在角度をあらためて基準にするので、追従の再開時に腕が飛びません。
 
+Quest 3 のページは `engage` を送りません。`xr.py` がもう一方の手のジェスチャーからスイッチを決め、追従対象の手だけを渡します（§5）。
+
 ## 5. メッセージ形式（`wire.py`）
 
 送信側 → Pi（WebSocket のテキストフレーム、JSON）:
@@ -105,6 +113,31 @@ Pi は映像を見ません。送られてきた関節点（ランドマーク�
 | `lm` | 正規化ランドマーク 21 点 `[x, y, z]`。x, y は画像の幅・高さに対する割合、z は手首基準の相対値 |
 | `w` | 任意。world ランドマーク 21 点（メートル、手中心） |
 | `size` | 任意。画像の `[幅, 高さ]`。縦横比の補正に使う |
+
+Quest 3 のページ（`web/xr.js`）だけは、この形を作らずに測ったものをそのまま送ります。`xr.py` が上と同じ形に変えてから、他の送信側と同じ経路へ流します。
+
+```json
+{"type": "xr", "t": 1734000000123, "src": "quest", "mode": "ar",
+ "view": [px, py, pz, qx, qy, qz, qw],
+ "hands": [{"h": "right", "j": [[x, y, z], null, "... 25 点"]}]}
+```
+
+| フィールド | 内容 |
+|---|---|
+| `view` | ヘッドセットの位置（メートル）と姿勢（クォータニオン x, y, z, w）。XR の `local-floor` 空間 |
+| `hands` | 追跡できている手。`h` は `"right"` / `"left"` |
+| `j` | WebXR Hand Input 仕様の順の 25 関節（メートル）。追跡できていない関節は `null` |
+
+変換の規則 (`xr.py`):
+
+- **並び**: WebXR は手首、親指 4、各指 5（手根骨から指先）の順です。MediaPipe には手根骨の点がないため、指先の番号が 1 つずつずれます（人差し指の先端は WebXR の 9 番、MediaPipe の 8 番）。`XR_JOINT_OF_LANDMARK` が対応表です。
+- **正規化ランドマーク**: ヘッドセットに仮想のカメラを置き、頭の向きのうち左右（yaw）だけに追従させます。見上げたり傾げたりしても、手は画像の中で動きません。画角は `quest.hfov_deg`、画像は 640×480 です。手首が頭より後ろにある手と、0.15 m 未満に近い手は「見えない」扱いになります。
+- **world ランドマーク**: 手の中心を原点にしたメートル座標です。`curl_source: world` のとき、指の角度はここから出ます。
+- **デッドマンスイッチ** (`quest.engage`):
+  - `other_fist`（既定）: 両手が見えていて、どちらか 1 手だけがグーのとき、もう一方の手が追従対象になります。グーは「4 本の指先から手のひら中心までの平均距離が、手首から手のひら中心までの `quest.fist_ratio` 倍以下」。`quest.engage_frames` フレーム続いてから有効になります。離す、どちらかの手が見えなくなる、両手グーのいずれでも即座に解除です。
+  - `other_pinch`: 同じ規則で、親指の先と人差し指の先が `quest.pinch_m` 未満をピンチとみなします。
+  - `off`: スイッチに触れません。別の装置が `control` メッセージを送ります。
+- 別の送信側がつなぐと、ジェスチャーの数え直しをします。順序乱れで捨てるフレームは数に入りません。
 
 ほかに次の制御メッセージがあります。
 
@@ -131,6 +164,7 @@ HTTP のエンドポイント:
 | エンドポイント | 内容 |
 |---|---|
 | `GET /` | `web/index.html`（ブラウザ側のページ） |
+| `GET /xr` | `web/xr.html`（Quest 3 のページ。WebXR は HTTPS が必要） |
 | `GET /web/...` | ページのスクリプト |
 | `GET /state` | 状態と回数の JSON。別ターミナルやスマホからの確認用 |
 | `WS /ws` | 関節点を受け取る |
@@ -155,7 +189,8 @@ HTTP のエンドポイント:
 
 - 既定は `angle_min` 20°、`angle_max` 160°（`config/default.yaml` の `curl_angle_min` / `curl_angle_max`）。
 - 正規化ランドマークは x・z が画像の幅、y が画像の高さで基準化されています。そのまま角度を出すと縦長に歪むため、`size` の縦横比で x・z を引き伸ばしてから角度を求めます（`size` が無ければ補正なし）。world ランドマークはメートルなので補正しません。
-- `curl_source: world` にすると world ランドマークから角度を求めます（送信側が `w` を付けている場合のみ。無ければ `lm` に戻ります）。
+- `curl_source: world` にすると world ランドマークから角度を求めます（送信側が `w` を付けている場合のみ。無ければ `lm` に戻ります）。Quest は `config/quest.yaml` でこちらを使います。
+- 手のひら（腕の入力）は、`curl_source` に関係なく常に正規化ランドマークから取ります。world ランドマークは手中心の座標で、位置を持っていないためです。
 - カールは時定数 0.08 秒のローパスと、1 ティックあたり最大 0.12 の変化量上限を通します（`smooth_tau_s` / `max_step`）。
 
 サーボの角度はフォークの開閉姿勢の間を補間します（`robot_io.py` の `move_fingers`）:
@@ -208,6 +243,8 @@ pitch        = 手首 → 中指 MCP のベクトルが画像面から持ち上�
 | 差分の上限 | 各軸 `max_delta`、全体を −100〜100 に制限 | `mapping.py` |
 | バス復旧 | 書き込みが 1 回失敗したらポートフラグを落として 1 回だけやり直す | `robot_io._with_bus_recovery()` |
 | ブラウザのフォーカス | ウィンドウからフォーカスが外れたら離した扱い | `web/app.js` |
+| Quest のデッドマンスイッチ | もう一方の手のグー。3 フレーム続いてから有効、解除は即時。両手が見えていないと動かない | `xr.py`（`XrConverter.convert`）· `landmark_server._accept_xr` |
+| Quest ページ | セッションの終了、ページが見えなくなったとき、切断時に `engage: false` を送る。ヘッドセットの追跡が落ちたらフレームを送らない | `web/xr.js` |
 
 ESTOP と `x` は**トルクを切りません**。保持するだけです。トルクが切れるのは `q` / Ctrl+C / SIGTERM で終了したときです（腕が脱力します）。
 
@@ -231,4 +268,7 @@ ESTOP と `x` は**トルクを切りません**。保持するだけです。�
 - 腕は差分方式なので、手が画面の外に出ると追従できません。広い範囲を動かすには、ENGAGE を離して手を戻し、また押します（クラッチ操作）。
 - 指は曲げ伸ばしのみです。親指の開閉や指の広げ縮めは動きません。
 - 手の甲・手のひらの区別（画像が鏡像かどうか）は MediaPipe の判定に任せています。`--hand right` / `left` で追従する手を限定できます。
-- 新しい送信側（別のモデル、Quest 3 など）を足すには、§5 の `lm` フレームを WebSocket で送るだけですみます。Pi 側は変更不要です。ただし 21 点を MediaPipe と同じ並びで送る必要があります（Quest のハンドトラッキングは関節の定義が違うため、変換が必要です）。
+- Quest 3 の送信側は §5 の `xr` フレームで送り、`xr.py` が 21 点へ変換します（2026-12-13）。他の送信側を足すには、`lm` フレームを MediaPipe と同じ並びで送るだけですみます。
+- Quest 3 は実機では未確認です（[verification.md](verification.md) §3）。自己署名証明書のページでセッションが開けるか、`immersive-ar` で手の追跡が使えるかは実機で決まります。グーの閾値 `quest.fist_ratio` も実機で調整します。
+- 両腕（2 台）にはこのままでは使えません。デッドマンスイッチに両手を使っているためです。
+- 腕は差分方式のままです。実距離の手首姿勢は Pi に届いているので、位置 IK への拡張はできます。

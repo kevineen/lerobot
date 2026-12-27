@@ -3,14 +3,24 @@ import os
 import sys
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from handpose import is_rotation, pose_from_landmarks  # noqa: E402
+from landmark_server import LandmarkServer  # noqa: E402
 from synth import synth_hand  # noqa: E402
-from wire import HandData, make_frame, parse_frame, select_hand  # noqa: E402
+from wire import HandData, make_frame, make_pose_frame, parse_frame, parse_pose_frame, select_hand  # noqa: E402
 
 
 def roundtrip(frame):
     return parse_frame(json.loads(json.dumps(frame)))
+
+
+def sample_pose():
+    """A right hand half a metre in front of a camera, wrist at (0, 0, 0.5)."""
+    lm = synth_hand(palm=(0.0, 0.0)) * 0.1
+    return pose_from_landmarks(lm - lm[0] + [0.0, 0.0, 0.5], 0.9, "right", 0.0)
 
 
 class FrameTest(unittest.TestCase):
@@ -97,6 +107,99 @@ class SelectHandTest(unittest.TestCase):
 
     def test_any_takes_the_most_confident(self):
         self.assertIs(select_hand([self.right, self.left], "any"), self.left)
+
+
+class PoseFrameTest(unittest.TestCase):
+    def test_roundtrip(self):
+        frame = make_pose_frame(sample_pose(), engage=True, src="rgbd", size=(640, 480), t=5)
+        self.assertEqual(frame["type"], "pose")
+        sample = parse_pose_frame(json.loads(json.dumps(frame)))
+        self.assertIsNotNone(sample)
+        hand = sample.hands[0]
+        self.assertIsNone(hand.lm)
+        self.assertEqual(hand.handedness, "Right")
+        self.assertAlmostEqual(hand.score, 0.9, places=4)
+        pose = hand.pose
+        self.assertEqual(pose.handedness, "right")
+        np.testing.assert_allclose(pose.joints_3d, sample_pose().joints_3d, atol=1e-6)
+        np.testing.assert_allclose(pose.joint_confidences, sample_pose().joint_confidences, atol=1e-4)
+        np.testing.assert_allclose(pose.wrist_pose, sample_pose().wrist_pose, atol=1e-5)
+        np.testing.assert_allclose(pose.camera_intrinsics, sample_pose().camera_intrinsics, atol=1e-4)
+        self.assertEqual(sample.size, (640.0, 480.0))
+
+    def test_minimal_entry(self):
+        """Only joints and a label: the wrist frame and the intrinsics are derived, the score is the confidence."""
+        frame = make_pose_frame(None)
+        frame["hands"] = [{"h": "right", "s": 0.5, "j": sample_pose().joints_3d.tolist()}]
+        pose = parse_pose_frame(frame).hands[0].pose
+        np.testing.assert_allclose(pose.joint_confidences, 0.5)
+        self.assertTrue(is_rotation(pose.wrist_rotation))
+        np.testing.assert_allclose(pose.camera_intrinsics, np.eye(3))
+
+    def test_frame_without_a_hand(self):
+        frame = make_pose_frame(None)
+        self.assertEqual(parse_pose_frame(frame).hands, [])
+
+
+class MalformedPoseFrameTest(unittest.TestCase):
+    def assertRejected(self, msg):
+        self.assertIsNone(parse_pose_frame(msg))
+
+    def frame(self, **changes):
+        frame = make_pose_frame(sample_pose())
+        frame["hands"][0].update(changes)
+        return frame
+
+    def test_joints(self):
+        self.assertRejected(self.frame(j=[[0.0, 0.0, 0.0]] * 20))
+        self.assertRejected(self.frame(j=[[0.0, 0.0, 3.0]] * 21))  # 3 m: beyond POSE_LIMIT
+        self.assertRejected(self.frame(j=[[0.0, 0.0, np.nan]] * 21))
+        self.assertRejected(self.frame(j="nope"))
+
+    def test_wrist_frame(self):
+        pose = sample_pose()
+        self.assertRejected(self.frame(w=(pose.wrist_pose * 2.0).tolist()))  # not a rotation
+        wrist = pose.wrist_pose.copy()
+        wrist[3] = [0.0, 0.0, 0.0, 2.0]
+        self.assertRejected(self.frame(w=wrist.tolist()))
+        self.assertRejected(self.frame(w=np.eye(3).tolist()))
+
+    def test_confidences(self):
+        self.assertRejected(self.frame(c=[0.5] * 20))
+        self.assertRejected(self.frame(c=[1.5] * 21))
+        self.assertRejected(self.frame(c=[-0.1] * 21))
+        self.assertRejected(self.frame(c="x"))
+
+    def test_intrinsics(self):
+        self.assertRejected(self.frame(k=np.eye(3, 4).tolist()))
+        self.assertRejected(self.frame(k=[[1.0, 0.0, 0.0]] * 2))
+
+    def test_envelope(self):
+        self.assertRejected({"type": "pose"})
+        self.assertRejected({"type": "pose", "hands": ["nope"]})
+        self.assertRejected({"type": "pose", "hands": [{"h": 3, "j": sample_pose().joints_3d.tolist()}]})
+        frame = make_pose_frame(sample_pose())
+        frame["size"] = [640]
+        self.assertRejected(frame)
+
+
+class ServerPoseTest(unittest.TestCase):
+    def test_pose_frame_is_kept_and_stamped_with_the_server_clock(self):
+        server = LandmarkServer(port=0)
+        self.assertIsNone(server.accept(make_pose_frame(sample_pose(), engage=True), "ws", now=10.0))
+        sample, engage, t_recv, _ = server.snapshot()
+        self.assertTrue(engage)
+        self.assertEqual(t_recv, 10.0)
+        self.assertEqual(sample.hands[0].pose.timestamp, 10.0)
+        self.assertIsNone(server.accept(make_pose_frame(None), "ws", now=10.1))  # the hand went away
+        self.assertEqual(server.snapshot()[0].hands, [])
+
+    def test_malformed_pose_is_rejected(self):
+        server = LandmarkServer(port=0)
+        frame = make_pose_frame(sample_pose())
+        frame["hands"][0]["j"] = [[0.0, 0.0, 0.0]] * 20
+        self.assertEqual(server.accept(frame, "ws", now=10.0), "malformed pose frame")
+        self.assertIsNone(server.snapshot()[0])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,6 @@
+# Pi side of the retargeting mode (`run_server.py --mode retarget`), into the fork's own venv:
+#   uv pip install --python .venv/bin/python -r local_tools/hand_teleop/requirements-pi.txt
+# mujoco (Apache-2.0) runs the arm kinematics of the integrated MJCF; daqp (MIT) solves the IK QP.
+# numpy is already there. Nothing else is needed: the QP-IK core is read from ~/robot/sim2rl.
+mujoco>=3.3
+daqp>=0.10

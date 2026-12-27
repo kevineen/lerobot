@@ -1,6 +1,6 @@
 # hand_teleop — 調査メモ
 
-調査日: 2026-12-12 · 出典は末尾の §7。ライセンスは GitHub API と PyPI で照会しました（Seeed Wiki の記事のみ表記なし）。
+調査日: 2026-12-12（§1〜§7）· 2026-12-13（§4 の追加調査と §9）。出典は末尾の §8。ライセンスは GitHub API と PyPI で照会しました（Seeed Wiki の記事のみ表記なし）。
 
 「確認」は資料や実機で確かめたこと、「評価」はそれに基づく判断で、動かして確かめたものではありません。
 
@@ -66,6 +66,25 @@ GitHub の README（`stable` ブランチ、2026-12-12 取得）による内容:
 
 **評価**: 今ある実機の AmazingHand（Feetech サーボ、シリアル）を動かす道具としては使う道が README の範囲では示されていません。目的がシミュレータ内のデクスタラスハンドの研究・データ収集なら候補になりますが、Windows x86_64 と Unreal Engine が必要です。今回は使わない、という結論です。
 
+### 2026-12-13 の追加調査（README の外も調べた）
+
+README のほかに、公式ドキュメント、`stable` ブランチのプラグインと `teleop.proto`、CHANGELOG を読みました。**実行はしていません**。
+
+| 項目 | 内容 | 根拠 |
+|---|---|---|
+| 版 | CHANGELOG の最新は 1.1.0 | CHANGELOG |
+| Quest 3 単体 | README に「SuperDex Teleop can run natively on-device on Quest 3 (experimental). No remote PC, no streaming.」。CHANGELOG に「Standalone Meta Quest packaging with UE 5.8 is experimental.」 | README、CHANGELOG |
+| 手の入力 | OpenXR の hand tracking のみ。公式: 「OpenXR hand tracking is currently the only open-source device integration.」「Additional pose sources are planned for future releases.」 | Teleoperation の文書 |
+| Quest 版の SDK | 「It uses Epic's OpenXR integration and does not require the Meta XR Plugin.」 | Quest Packaging (Experimental) の文書 |
+| リターゲット先 | 同梱の例は Wuji Hand 2、Tesollo DG-5F、Robotiq 2F-85 と、FR3 V2 / Tianji M6 との組み合わせ。SO-10x と AmazingHand は無い | CHANGELOG、Teleoperation の文書 |
+| 外部へのインタフェース | `TeleopNodeZenoh`（任意、既定は無効）。Zenoh + protobuf (nanopb)。`superdex.teleop.v1` の `DoubleArray` と `PoseArray`。キーは `teleop/robot_name/arm_joint_targets` の形 | プラグインの README、`teleop.proto` |
+| 実機についての注意 | 「A simulated example is not a ready-to-use real-robot safety or control stack.」「These checks are interaction safeguards, not a complete real-robot safety system.」 | Teleoperation の文書 |
+| ROS | 自作はできるが「It is an extension interface, not a bundled ROS integration.」 | 同上 |
+| 記録 | Rerun のエピソード形式。LeRobot 形式への書き出しは見つからない | CHANGELOG |
+| ライセンス | README の License 節: 自前のソースは Apache 2.0、アセットと文書は CC-BY-4.0（個別の記載があるものを除く）、`superdex_mesh_cli` は GPLv3。「Certain third party dependencies and third party assets in this repo are licensed for non-commercial/academic uses only.」どれが該当するかは各ファイルの LICENSE / NOTICE で確認する必要があります（未確認） | README |
+
+**評価（変更なし）**: v1.1.0 で外部プロセスへ関節目標を送る道 (`TeleopNodeZenoh`) はできましたが、出力は同梱ロボット向けのリターゲット結果です。SO-102 と AmazingHand を動かすには、Windows 上の Unreal Engine で両方の定義と IK 設定を自作し、Zenoh から Feetech のシリアルへの変換も書くことになります。実機の入力装置としては引き続き使わず、シミュレーションと合成データの候補として残します（§9）。
+
 ## 5. Quest 3 のハンドトラッキングに置き換える道（評価）
 
 **分かっていること**
@@ -82,6 +101,14 @@ GitHub の README（`stable` ブランチ、2026-12-12 取得）による内容:
 | B | メインPC の Isaac Teleop 側でハンドトラッキングを受け、既存ブリッジに指関節を追加する | ブリッジ契約の拡張（`docs/09` の変更） | Isaac Teleop の手の出力形式、今回のリポジトリ改名の影響 |
 
 **進め方の評価**: まず MediaPipe 版を実機で一度動かして、安全策と指の向き・範囲を確かめる方が早いです。Pi 側（状態機械・安全策・`move_fingers`）はそのまま流用でき、送信側だけを差し替えられます。
+
+**2026-12-13 の更新: 候補 A を実装しました**（`web/xr.html` · `web/xr.js` · `xr.py`）。ライセンス上の理由は §9 に書きました。
+
+- ページは測った 25 関節と頭の姿勢を送るだけにして、21 点への変換とスイッチの判定は Pi 側の `xr.py` で行います。変換を Python のテストで押さえられるようにするためです（`docs/design.md` §5）。
+- 関節の対応は確認できました。WebXR は手首、親指 4、各指 5（手根骨から指先）の順で、MediaPipe に手根骨の点がないため指先の番号が 1 つずつずれます。
+- 独自の HTTPS は自己署名証明書で出します。Meta SDK も第三者 JS も使いません。
+- Quest 3 実機での確認（セッションが開けるか、AR での手の追跡、グーの閾値）はまだです（`docs/verification.md` §3、so101-lab の `docs/28`）。
+- 候補 B は見送りです。CloudXR は NVIDIA の別ライセンスが必要で、WebXR だけで足りるためです。
 
 ## 6. 注意（2026-12-12 時点）
 
@@ -126,3 +153,77 @@ GitHub の README（`stable` ブランチ、2026-12-12 取得）による内容:
 | [websockets](https://pypi.org/project/websockets/) | PC 側 | BSD-3-Clause |
 | [pynput](https://pypi.org/project/pynput/) | PC 側のキー入力 | LGPL-3.0 |
 | [opencv-python](https://pypi.org/project/opencv-python/) | PC 側 | Apache-2.0 |
+| [WebXR Hands（Meta Horizon OS のブラウザ）](https://developers.meta.com/vr/documentation/web/webxr-hands/) | §9.3: 25 関節、palm pinch の予約 | 文書（N/A） |
+| [Mixed Reality Support in Quest Browser（Meta）](https://developers.meta.com/vr/documentation/web/webxr-mixed-reality) | §9.3: `immersive-ar` のパススルー | 文書（N/A） |
+| [WebXR Hand Input — Level 1（W3C）](https://www.w3.org/TR/webxr-hand-input-1/) | 関節名と並び | 仕様（N/A） |
+| [mmpose（RTMPose）](https://github.com/open-mmlab/mmpose) · [projects/rtmpose の README](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose) · [COCO 学習の設定](https://github.com/open-mmlab/mmpose/blob/main/configs/body_2d_keypoint/rtmpose/coco/rtmpose-m_8xb256-420e_coco-256x192.py) | §9.2 | **Apache-2.0**（コード）。重みは学習データのライセンスに従う |
+| [COCO-WholeBody](https://github.com/jin-s13/coco-wholebody) | §9.2 | **非商用**（"ONLY for research and non-commercial use"） |
+| [rtmlib](https://github.com/Tau-J/rtmlib) | §9.2 | Apache-2.0（未導入） |
+| [Open-TeleVision](https://github.com/OpenTeleVision/TeleVision) | §9.3 | Apache-2.0（未導入） |
+| [NVIDIA Isaac Capture](https://github.com/NVIDIA/IsaacCapture) | §9.1 | Apache-2.0（既定）。CloudXR と OVXR 系は NVIDIA の別ライセンス |
+| [Abdlkarim ら 2024（Behavior Research Methods 56(2)）](https://doi.org/10.3758/s13428-022-02051-8) | §9.3: Meta Quest 2 の手トラッキング精度 | 論文（N/A） |
+| [SuperDex の Teleoperation](https://projectsuperdex.com/robotics/docs/latest/unreal/teleoperation/) · [Quest Packaging (Experimental)](https://projectsuperdex.com/robotics/docs/latest/unreal/tutorials/quest/) · [CHANGELOG](https://github.com/facebookresearch/project_superdex/blob/stable/CHANGELOG.md) | §4 の追加調査 | Apache-2.0 / CC-BY-4.0（README） |
+| [Unreal Engine のライセンス](https://www.unrealengine.com/en-US/license) | §9.1: SuperDex に必要 | Epic の EULA（独自。要確認） |
+| [phosphobot](https://github.com/phospho-app/phosphobot) · [vr-teleop-kit](https://github.com/oscardvs/vr-teleop-kit) · [lerobot_teleoperator_so101_vuer](https://github.com/Oasis-Uniandes/lerobot_teleoperator_so101_vuer) | §9.1 | MIT · Apache-2.0 · **表記なし** |
+
+## 9. 入力方式の比較と商用利用（2026-12-13）
+
+「動画・画像（カメラ）」と「Quest 3」のどちらで操作するかを、商用利用できる部品に限って調べました。ライセンスは一次資料（LICENSE ファイル、公式の README とドキュメント、設定ファイル）から読みました。「評価」はそれに基づく判断で、動かして確かめたものではありません。実機での確認は [verification.md](verification.md) です。
+
+### 9.1 判定
+
+| 方式 | ライセンス（確認） | 商用 | 適合（評価） | 判断 |
+|---|---|---|---|---|
+| Quest 3 のブラウザ + 自作の WebXR ページ | Web 標準の API のみ。Meta SDK も第三者 JS も不要 | ○ | 25 関節をメートル単位で取得。推論が要らず、Pi の :8790 にそのまま乗る | **採用**。§5 の候補 A（`web/xr.*` と `xr.py`） |
+| カメラ + MediaPipe（現行） | コードは Apache-2.0。モデルファイル `hand_landmarker.task` 単体の明記は未確認 | ○ 見込み（要確認） | 21 点。単眼なので奥行きは推定。推論は PC のブラウザか Python | **維持**。実機確認は T-P2-07 · T-P2-08 |
+| RTMPose（mmpose） | コードは Apache-2.0。公式の学習済み重みは非商用のデータセットで学習 | ×（公式の重み） | 体は 17 点で指の点は無い。指を出すモデルは非商用データで学習 | **使わない**（§9.2） |
+| Open-TeleVision（+ Vuer） | Apache-2.0（Vuer は MIT） | ○ | Quest 3 はブラウザの WebXR 経由。指は dex-retargeting、腕は Pinocchio の IK で、PC 側に一式が要る | 参考実装。未導入 |
+| NVIDIA Isaac Capture（旧 Isaac Teleop）+ CloudXR | 本体は Apache-2.0。CloudXR のネイティブライブラリと OVXR 系は NVIDIA の別ライセンス | 要確認（EULA） | ラボの Quest ブリッジ（so101-lab の docs/09）はコントローラー方式。手を橋渡しするコードは無い | 現状維持。今回は使わない |
+| コミュニティ製（phosphobot · vr-teleop-kit · lerobot_teleoperator_so101_vuer） | MIT · Apache-2.0 · ライセンス表記なし | ○ · ○ · **不可**（表記が無いものは許諾が無いのと同じ） | いずれもコントローラーか、手首の姿勢とピンチのみ。指関節は出ない | 見送り |
+| Meta Movement SDK | Oculus SDK ライセンス（独自） | 要確認 | Unity / Unreal が必要 | 不要。ブラウザ経由なら同梱しない |
+| Project SuperDex | 自前のソースは Apache-2.0、アセットと文書は CC-BY-4.0。README に「一部の第三者依存・アセットは非商用/学術のみ」と明記。Unreal Engine は Epic の EULA | 条件付き | シミュレーション内のテレオペ。SO-10x と AmazingHand の定義は無い（§4） | 実機には**使わない**。シミュレーション用の候補 |
+| OpenPose · MANO 系（HaMeR · WiLoR · FrankMocap · Hand4Whole）· Ultralytics YOLO | 非商用 · 非商用（MANO が必須）· AGPL-3.0 | × | — | 対象外 |
+
+### 9.2 RTMPose について
+
+**確認できたこと**
+
+- コード（mmpose）は Apache-2.0 です。
+- `projects/rtmpose/README.md` に license · commercial · academic の語は **1 件もありません**。重みの商用可否について、公式の説明も保証も無い状態です。
+- 公式の学習済み重みの学習データは、README に次のように書かれています。
+
+| 重み | 学習データ（README の記載） | 商用での意味 |
+|---|---|---|
+| 体（`projects/rtmpose` の主要モデル） | AI Challenger + COCO。`*` 付きは 7 データセット（AI Challenger, MS COCO, CrowdPose, MPII, sub-JHMDB, Halpe, PoseTrack18） | AI Challenger は配布元が非商用と明記（OpenDataLab の記載。原文は未確認） |
+| 手（21 点） | 5 データセット（COCO-Wholebody-Hand, OneHand10K, FreiHand2d, RHD2d, Halpe） | COCO-WholeBody は非商用 |
+| 全身 RTMW（133 点） | 14 データセット（AI Challenger, CrowdPose, MPII, sub-JHMDB, Halpe, PoseTrack18, COCO-Wholebody, UBody, Human-Art, WFLW, 300W, COFW, LaPa, InterHand） | COCO-WholeBody と Human-Art は非商用 |
+| DWPose | COCO-WholeBody と UBody | 非商用 |
+
+- COCO-WholeBody の README（Terms of Use）: 「COCO-WholeBody dataset is ONLY for research and non-commercial use.」。商用は同じページに記載の窓口への連絡が必要です。
+- 本体ライブラリ側に COCO のみで学習した体モデルがあります（`configs/body_2d_keypoint/rtmpose/coco/`）。ただし設定ファイル `rtmpose-m_8xb256-420e_coco-256x192.py` では、バックボーンの初期値が `cspnext-m_udp-aic-coco_210e-256x192-…pth`（AIC+COCO の事前学習）です。
+- 体モデルの出力は 17 点（Halpe26 は 26 点）で、手の点はありません。
+- 性能の記載は「Our RTMPose-m achieves 75.8% AP on COCO with 90+ FPS on an Intel i7-11700 CPU and 430+ FPS on an NVIDIA GTX 1660 Ti GPU」です。
+
+**評価**
+
+- 公式の重みはそのままでは商用に使えません。
+- 仮に体モデルだけを商用で使えたとしても、指の点がないので AmazingHand を動かせません。
+- 商用で RTMPose 系を使う道は、商用可能なデータを集めて自前で学習し、ONNX に書き出すことです（`rtmlib` は Apache-2.0 で、mmcv が要りません）。今回は MediaPipe と Quest 3 を先に進めます。
+
+### 9.3 Quest 3 の手トラッキング（確認できたこと）
+
+| 項目 | 内容 | 根拠 |
+|---|---|---|
+| 関節 | ブラウザは手の追跡に対応。1 手 25 の skeleton joints | Meta の WebXR Hands の文書、W3C 仕様の関節一覧 |
+| システム予約のジェスチャ | palm pinch は両手ともシステム用。**左手の palm pinch はメニューボタン扱いで WebXR セッションが終わる**。通常のピンチは手の Gamepad のボタンとして届く | Meta の WebXR Hands の文書 |
+| 出ないもの | 肘・肩・体幹の関節（25 関節は手首と指のみ） | W3C 仕様の関節一覧 |
+| パススルー | ブラウザは `immersive-ar` に対応。パススルーの画素は取得できない。対応機は Quest 2 と Quest Pro と記載（Quest 3 の明記は無し） | Meta の Mixed Reality Support in Quest Browser |
+| 未確認 | `immersive-ar` のセッションで手の追跡が使えるか（文書に記載が無い）。自己署名証明書のページでセッションを開けるか | 実機で確認する（T-P2-19） |
+| 精度 | Meta Quest 2 の計測: 指先の位置誤差 平均 1.1 cm、指関節角の誤差 9.6°、遅延 45.0 ms | Abdlkarim ら 2024 |
+| Open-TeleVision での Quest 3 | README は「For Meta Quest3, installation of the certificate is not trivial. We need to use a network streaming solution.」とし、ngrok で HTTPS を公開している | Open-TeleVision の README |
+
+### 9.4 決定（評価）
+
+1. **第 1 に Quest 3 + 自作の WebXR ページ**。推論が要らないので Pi に負荷が掛かりません。実距離の 3D 関節なので、指の角度が手の向きに依存しにくい。Meta SDK を同梱しないので、SDK のライセンスを確認する必要もありません。
+2. **第 2 にカメラ + MediaPipe**（現行）。ヘッドセットを着けたくないときと、録画した映像の再生に使います。モデルファイルのライセンス表記は、配布の前に確認します。
+3. **RTMPose と SuperDex は実機の入力には使わない**。SuperDex はシミュレーション用の候補として残します。

@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>ハンドテレオペ — Quest 3</title>
+  <style>
+    :root {
+      --bg: #0f1420;
+      --panel: #182034;
+      --line: #2b3652;
+      --text: #e6ebf5;
+      --muted: #93a0bd;
+      --accent: #4c8dff;
+      --ok: #2fbf71;
+      --warn: #f2b705;
+      --bad: #ef476f;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 600; }
+    .chip {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .chip[data-level="ok"] { color: var(--ok); border-color: var(--ok); }
+    .chip[data-level="warn"] { color: var(--warn); border-color: var(--warn); }
+    .chip[data-level="bad"] { color: var(--bad); border-color: var(--bad); }
+    main { flex: 1; max-width: 760px; padding: 12px; }
+    .panel { display: flex; flex-direction: column; gap: 10px; }
+    .box {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .box h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button {
+      font: inherit;
+      color: var(--text);
+      background: #232d47;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 14px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: default; }
+    #btn-ar, #btn-vr { font-weight: 700; background: #27406f; border-color: var(--accent); }
+    #stop { background: #4a1b2a; border-color: var(--bad); font-weight: 700; }
+    #banner {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(10, 14, 24, 0.86);
+      font-size: 13px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      display: none;
+    }
+    #banner[data-level="warn"] { display: block; border: 1px solid var(--warn); }
+    #banner[data-level="bad"] { display: block; border: 1px solid var(--bad); }
+    #banner[data-level="info"] { display: block; border: 1px solid var(--line); }
+    ol { margin: 0; padding-left: 1.4em; font-size: 13px; line-height: 1.7; }
+    .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; font-size: 13px; }
+    .kv span:nth-child(odd) { color: var(--muted); }
+    footer { padding: 8px 14px 14px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ハンドテレオペ（Quest 3）</h1>
+    <span class="chip" id="chip-ws">サーバ: 切断</span>
+    <span class="chip" id="chip-xr">WebXR: 確認中</span>
+    <span class="chip" id="chip-session">セッション: なし</span>
+    <span class="chip" id="chip-hands">手: -</span>
+    <span class="chip" id="chip-state">状態: -</span>
+  </header>
+
+  <main>
+    <div class="panel">
+      <div class="box">
+        <h2>開始</h2>
+        <div class="row">
+          <button id="btn-ar" disabled>AR で開始（パススルー）</button>
+          <button id="btn-vr" disabled>VR で開始</button>
+          <button id="stop">停止（ESTOP）</button>
+        </div>
+        <div id="banner"></div>
+      </div>
+
+      <div class="box">
+        <h2>使い方</h2>
+        <ol>
+          <li>Quest の設定で手の追跡（Hand and body tracking）をオンにし、コントローラーを置きます。</li>
+          <li>「AR で開始」を押します。開かないときは「VR で開始」を試します。</li>
+          <li>両手をヘッドセットの前に出し、<strong>もう一方の手を握っている間だけ</strong>ロボットが追従します。離すとその場で止まります。</li>
+          <li>入るとき上昇する音、離すとき下降する音が鳴ります（Pi の状態が変わったとき）。</li>
+          <li>左手の手のひらを上に向けて親指と人差し指をつまむと Quest のメニューになり、セッションが終わります。</li>
+          <li>終了はヘッドセットを外すか Quest のメニューから。ヘッドセットを外すとロボットは止まります（保持）。</li>
+        </ol>
+      </div>
+
+      <div class="box">
+        <h2>状態（Pi から 1 秒に 10 回）</h2>
+        <div class="kv">
+          <span>関節フレーム</span><span id="info-lm">-</span>
+          <span>送信からの経過</span><span id="info-age">-</span>
+          <span>制御モード</span><span id="info-control">-</span>
+          <span>このページが送った数</span><span id="info-sent">0</span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    このページは手の関節と頭の位置を送るだけです。21 点への変換と安全策は Pi 側にあります。
+    第三者のスクリプトは読み込んでいません。
+  </footer>
+
+  <script type="module" src="/web/xr.js"></script>
+</body>
+</html>

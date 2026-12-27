@@ -1,37 +1,57 @@
 #!/usr/bin/env python
-"""WebSocket landmark receiver plus the web page that produces them (aiohttp).
+"""WebSocket landmark receiver plus the web pages that produce them (aiohttp).
 
     GET /            web/index.html: the browser producer (MediaPipe runs in the browser)
-    GET /web/...     its scripts
+    GET /xr          web/xr.html: the Quest headset producer (WebXR hand tracking, see xr.py)
+    GET /web/...     their scripts
     WS  /ws          landmark producer -> server (see wire.py), server -> status
     GET /state       status and counters as JSON, for a second terminal or a phone
 
-One producer at a time: a newly connected producer replaces the previous one. The server only
-keeps the latest frame; what to do with it is decided by the control loop (see teleop.py).
+With a certificate the same pages and socket are served over HTTPS (wss://), which a headset needs
+for WebXR. One producer at a time: a newly connected producer replaces the previous one. The server
+only keeps the latest frame; what to do with it is decided by the control loop (see teleop.py).
 """
 
 import asyncio
 import json
 import logging
+import math
+import ssl
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 
 from aiohttp import web
 
-from wire import HandSample, parse_frame
+from wire import HandSample, parse_frame, parse_pose_frame
+from xr import XrConverter
 
 logger = logging.getLogger(__name__)
 
 
 class LandmarkServer:
-    def __init__(self, host: str = "0.0.0.0", port: int = 8790, web_dir: Path | None = None, status_hz: float = 10.0):
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = 8790,
+        web_dir: Path | None = None,
+        status_hz: float = 10.0,
+        xr: XrConverter | None = None,
+        tls_cert: str | None = None,
+        tls_key: str | None = None,
+    ):
+        if tls_cert is None and tls_key is not None:
+            raise ValueError("a TLS key without a certificate")
         self.host = host
         self.port = port
         self.web_dir = Path(web_dir) if web_dir else None
         self.status_hz = status_hz
         self.port_actual: int | None = None
+        self.xr = xr  # turns "xr" messages (Quest) into landmarks; None refuses them
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
 
         self._lock = threading.Lock()
         self._sample: HandSample | None = None
@@ -110,6 +130,10 @@ class LandmarkServer:
             with self._lock:
                 self._engage = engage
             return None
+        if kind == "xr":
+            return self._accept_xr(msg, source, now)
+        if kind == "pose":
+            return self._accept_pose(msg, source, now)
         if kind != "lm":
             self._bump("malformed")
             return f"unknown message type {kind!r}"
@@ -118,21 +142,79 @@ class LandmarkServer:
         if sample is None:
             self._bump("malformed")
             return "malformed lm frame"
+        t_sent = self._t_sent_of(msg, now)
+        if t_sent is None:
+            self._bump("malformed")
+            return "malformed timestamp"
+        return self._keep(sample, bool(msg.get("engage", False)), t_sent, msg.get("src", source), source, now)
+
+    def _accept_pose(self, msg: dict, source: str, now: float | None) -> str | None:
+        """A "pose" frame (metric hands, see wire.py). The poses are stamped with the server clock,
+        which is the clock the smoother and the control loop run on."""
+        sample = parse_pose_frame(msg)
+        if sample is None:
+            self._bump("malformed")
+            return "malformed pose frame"
+        t_sent = self._t_sent_of(msg, now)
+        if t_sent is None:
+            self._bump("malformed")
+            return "malformed timestamp"
         now = time.perf_counter() if now is None else now
+        for hand in sample.hands:
+            hand.pose = replace(hand.pose, timestamp=now)
+        return self._keep(sample, bool(msg.get("engage", False)), t_sent, msg.get("src", source), source, now)
+
+    def _t_sent_of(self, msg: dict, now: float | None):
+        """The producer clock of a frame (ms), or None if it is not a finite number. Absent means "now"."""
+        t_sent = msg.get("t", time.perf_counter() if now is None else now)
+        if isinstance(t_sent, bool) or not isinstance(t_sent, (int, float)) or not math.isfinite(t_sent):
+            return None
+        return t_sent
+
+    def _accept_xr(self, msg: dict, source: str, now: float | None) -> str | None:
+        """A Quest frame. It is converted under the lock, so that only frames that are kept count for the gesture."""
+        if self.xr is None:
+            self._bump("malformed")
+            return "malformed xr frame: no converter (run_server.py needs a quest section)"
+        now = time.perf_counter() if now is None else now
+        t_sent = self._t_sent_of(msg, now)
+        if t_sent is None:
+            self._bump("malformed")
+            return "malformed timestamp"
         with self._lock:
-            same_producer = source == self._source
-            if same_producer and self._sample is not None and msg.get("t", now) < self._t_sent:
+            if source != self._source:
+                self.xr.reset()  # the gesture count of the previous producer does not carry over
+            if source == self._source and self._sample is not None and t_sent < self._t_sent:
                 self._counters["out_of_order"] += 1
                 return "frame older than the previous one"
-            self._sample, self._t_recv, self._source = sample, now, source
-            self._t_sent = msg.get("t", now)
-            self._engage = bool(msg.get("engage", False))
-            self._producer = msg.get("src", source)
-            self._counters["frames"] += 1
-            self._stamps.append(now)
-            while self._stamps and now - self._stamps[0] > 2.0:
-                self._stamps.popleft()
+            converted = self.xr.convert(msg)
+            if converted is not None:
+                self._store(*converted, t_sent, msg.get("src", source), source, now)
+        if converted is None:
+            self._bump("malformed")
+            return "malformed xr frame"
         return None
+
+    def _keep(self, sample: HandSample, engage: bool | None, t_sent: float, producer: str, source: str, now: float | None):
+        """Make `sample` the latest frame of `source`. `engage` None leaves the dead-man switch as it is."""
+        now = time.perf_counter() if now is None else now
+        with self._lock:
+            if source == self._source and self._sample is not None and t_sent < self._t_sent:
+                self._counters["out_of_order"] += 1
+                return
+            self._store(sample, engage, t_sent, producer, source, now)
+
+    def _store(self, sample: HandSample, engage: bool | None, t_sent: float, producer: str, source: str, now: float) -> None:
+        """The caller holds the lock."""
+        self._sample, self._t_recv, self._source = sample, now, source
+        self._t_sent = t_sent
+        if engage is not None:
+            self._engage = engage
+        self._producer = producer
+        self._counters["frames"] += 1
+        self._stamps.append(now)
+        while self._stamps and now - self._stamps[0] > 2.0:
+            self._stamps.popleft()
 
     def snapshot(self) -> tuple[HandSample | None, bool, float, str | None]:
         """Latest sample, dead-man switch state, when the sample arrived (perf_counter clock), producer."""
@@ -193,27 +275,43 @@ class LandmarkServer:
             self._ready.set()
 
     async def _serve(self) -> None:
-        if self.web_dir is not None and not (self.web_dir / "index.html").is_file():
-            raise RuntimeError(f"web page not found: {self.web_dir / 'index.html'}")
+        for page in ("index.html", "xr.html"):
+            if self.web_dir is not None and not (self.web_dir / page).is_file():
+                raise RuntimeError(f"web page not found: {self.web_dir / page}")
         self._ws_lock = asyncio.Lock()  # asyncio locks belong to the loop they are first used in
         app = web.Application()
         app.router.add_get("/", self._index)
+        app.router.add_get("/xr", self._xr_page)
         if self.web_dir is not None:
             app.router.add_static("/web/", self.web_dir)
         app.router.add_get("/state", self._state)
         app.router.add_get("/ws", self._websocket)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, self.host, self.port)
+        ssl_context = None
+        if self.tls_cert is not None:
+            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_context.load_cert_chain(self.tls_cert, self.tls_key)
+        site = web.TCPSite(self._runner, self.host, self.port, ssl_context=ssl_context)
         await site.start()
         addresses = self._runner.addresses
         self.port_actual = addresses[0][1] if addresses else self.port
         logger.info(f"landmark server listening on port {self.port_actual}")
 
-    async def _index(self, request):
+    @property
+    def scheme(self) -> str:
+        return "https" if self.tls_cert is not None else "http"
+
+    async def _page(self, name: str):
         if self.web_dir is None:
             raise web.HTTPNotFound(text="no web page configured")
-        return web.FileResponse(self.web_dir / "index.html", headers={"Cache-Control": "no-store"})
+        return web.FileResponse(self.web_dir / name, headers={"Cache-Control": "no-store"})
+
+    async def _index(self, request):
+        return await self._page("index.html")
+
+    async def _xr_page(self, request):
+        return await self._page("xr.html")
 
     async def _state(self, request):
         return web.json_response({"status": self.status(), "stats": self.stats()})

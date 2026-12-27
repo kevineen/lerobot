@@ -7,8 +7,10 @@ Real robot (torque comes on and the hand opens at connect; Enter at this console
     python run_server.py --robot so102_amazing_hand --control hand \\
         --arm-port /dev/serial/by-id/<arm adapter> --hand-port /dev/serial/by-id/<hand adapter>
 
-Then open http://<Pi>:8790/ in a browser (camera and MediaPipe run there), or run
-pc/producer_py.py on a PC. The robot moves only while the producer's ENGAGE switch is held.
+Then open http://<Pi>:8790/ in a browser (camera and MediaPipe run there), run
+pc/producer_py.py on a PC, or open https://<Pi>:8790/xr in the browser of a Quest headset (WebXR hand
+tracking, so it needs --tls-cert / --tls-key). The robot moves only while the producer's ENGAGE switch
+is held: a button or key, or with the Quest a fist of the other hand.
 
 Console keys: Enter = enable motion (once at start, and again after an ESTOP),
               x = hold, q = quit. Ctrl+C = stop and torque off (the arm goes limp: support it).
@@ -21,6 +23,7 @@ import math
 import select
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -32,6 +35,7 @@ from landmark_server import LandmarkServer
 from mapping import ARM_JOINTS, FINGERS, ArmConfig, ArmDeltaMapper, FingerSmoother
 from robot_io import ROBOT_ID, make_sink
 from teleop import CONTROLS, HandTeleop
+from xr import XrConfig, XrConverter
 
 from lerobot.utils.robot_utils import precise_sleep
 
@@ -60,17 +64,21 @@ logger = logging.getLogger("hand_teleop")
 
 
 def load_config(path: Path) -> dict:
-    """Mapping options: a `fingers` and an `arm` section. Options left out keep their defaults."""
+    """Mapping options: a `fingers`, an `arm` and a `quest` section. Options left out keep their defaults."""
     data = yaml.safe_load(path.read_text()) if path.is_file() else {}
     if data is None:
         data = {}
-    if not isinstance(data, dict) or set(data) - {"fingers", "arm"}:
-        raise SystemExit(f"{path}: expected only 'fingers' and 'arm' sections")
+    if not isinstance(data, dict) or set(data) - {"fingers", "arm", "quest"}:
+        raise SystemExit(f"{path}: expected only 'fingers', 'arm' and 'quest' sections")
     fingers = dict(data.get("fingers") or {})
     unknown = set(fingers) - set(FINGER_OPTIONS)
     if unknown:
         raise SystemExit(f"{path}: unknown fingers option(s): {sorted(unknown)}")
-    return {"fingers": {**FINGER_OPTIONS, **fingers}, "arm": ArmConfig.from_dict(data.get("arm") or {})}
+    try:
+        quest = XrConfig.from_dict(data.get("quest") or {})
+    except ValueError as e:
+        raise SystemExit(f"{path}: {e}") from None
+    return {"fingers": {**FINGER_OPTIONS, **fingers}, "arm": ArmConfig.from_dict(data.get("arm") or {}), "quest": quest}
 
 
 def local_addresses() -> list[str]:
@@ -163,7 +171,14 @@ class TeleopRunner:
             curl_source=fingers["curl_source"],
             curl_angles=(fingers["curl_angle_min"], fingers["curl_angle_max"]),
         )
-        self.server = LandmarkServer(args.host, args.port, WEB_DIR)
+        self.server = LandmarkServer(
+            args.host,
+            args.port,
+            WEB_DIR,
+            xr=XrConverter(config["quest"]),
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+        )
         self.stop_event = threading.Event()
         self.error: BaseException | None = None
         if self.real_robot:
@@ -236,7 +251,7 @@ class TeleopRunner:
             print(
                 "\n接続しました（トルク ON、ハンドは開きます）。\n"
                 "  - 腕の周囲に物を置かない。終了時はトルクが切れて腕が脱力するので支える。\n"
-                "  - ブラウザ／producer の ENGAGE を長押ししている間だけ動きます。\n"
+                "  - ブラウザ／producer の ENGAGE が押されている間だけ動きます（Quest はもう一方の手を握っている間）。\n"
                 "  - 動かしたくなくなったら x（保持）、今すぐ止めたいときは Ctrl+C。"
             )
         if not sys.stdin.isatty():
@@ -311,18 +326,31 @@ def parse_args(argv=None):
     ap.add_argument("--host", default="0.0.0.0", help="interface for the web page and WebSocket (default all)")
     ap.add_argument("--port", type=int, default=8790, help="TCP port (default 8790; 8765 is the Web Remote)")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="mapping options (YAML)")
+    ap.add_argument(
+        "--tls-cert",
+        type=Path,
+        help="certificate (PEM) to serve HTTPS / WSS, as a Quest browser needs for WebXR; make one with tools/make_tls_cert.py",
+    )
+    ap.add_argument("--tls-key", type=Path, help="private key (PEM) of --tls-cert (default: the certificate file)")
     ap.add_argument("--log-dir", default=str(DEFAULT_LOG_DIR), help="where to write the CSV log (default ../logs)")
     ap.add_argument("--no-log", action="store_true", help="do not write a CSV log")
     ap.add_argument("--duration", type=float, default=None, help="exit after this many seconds")
     ap.add_argument("--console-hz", type=float, default=5.0, help="status line refresh rate (default 5)")
     ap.add_argument("--quiet", action="store_true", help="no status line")
     ap.add_argument("-v", "--verbose", action="store_true")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.tls_key is not None and args.tls_cert is None:
+        ap.error("--tls-key needs --tls-cert")
+    return args
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
     config = load_config(args.config)
+    for option, path in (("--tls-cert", args.tls_cert), ("--tls-key", args.tls_key)):
+        if path is not None and not path.is_file():
+            print(f"{option} のファイルがありません: {path}\ntools/make_tls_cert.py で証明書と秘密鍵を作れます。", file=sys.stderr)
+            return 1
     handler = _ConsoleHandler()
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"))
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, handlers=[handler])
@@ -330,6 +358,13 @@ def main(argv=None) -> int:
     runner = TeleopRunner(args, config)
     try:
         runner.server.start()
+    except ssl.SSLError as e:
+        print(
+            f"TLS 証明書を読み込めませんでした: {e}\n"
+            f"tools/make_tls_cert.py で証明書と秘密鍵を作り、--tls-cert と --tls-key に渡してください。",
+            file=sys.stderr,
+        )
+        return 1
     except OSError as e:
         print(
             f"ポート {args.port} を開けませんでした: {e}\n"
@@ -340,9 +375,15 @@ def main(argv=None) -> int:
 
     port = runner.server.port_actual
     addresses = local_addresses() or ["<Pi の IP>"]
-    print(f"Landmark server on port {port}  (robot={args.robot}, control={args.control})")
+    scheme = runner.server.scheme
+    print(f"Landmark server on port {port}  (robot={args.robot}, control={args.control}, {scheme})")
     for address in addresses:
-        print(f"  ページ:   http://{address}:{port}/      WebSocket: ws://{address}:{port}/ws")
+        print(f"  ページ:   {scheme}://{address}:{port}/      WebSocket: {scheme}://{address}:{port}/ws")
+    quest = f"  Quest 3:  {scheme}://{addresses[0]}:{port}/xr"
+    if scheme == "https":
+        print(f"{quest}      （ブラウザの証明書の警告は受理してください）")
+    else:
+        print(f"{quest}  ← Quest は HTTPS が必要です（--tls-cert と --tls-key）")
     if runner.csv is not None:
         print(f"  ログ:     {runner.csv.path}")
 

@@ -98,7 +98,9 @@ class HandTeleop:
         use_world = self.curl_source == "world" and hand.world is not None
         points = hand.world if use_world else hand.lm
         aspect = 1.0 if use_world else sample.aspect  # world landmarks are metric
-        palm = palm_features(points, sample.aspect)
+        # the palm is always taken from the normalised landmarks: the world ones are hand-centred, so
+        # they carry no position and following them would not move the arm
+        palm = palm_features(hand.lm, sample.aspect)
         curls = finger_curls(points, *self.curl_angles, aspect=aspect)
         if self.state != "engaged":  # rising edge of the switch: the current pose is the new reference
             self.mapper.engage(palm, self.sink.current_joints())

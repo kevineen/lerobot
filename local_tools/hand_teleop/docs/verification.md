@@ -1,9 +1,9 @@
 # hand_teleop — 検証記録
 
-最終確認: 2026-12-12 · 場所: Pi 4（アドレスは `hostname -I` で確認）· **トルクなし**
+最終確認: 2026-12-13（Quest 経路: §2 の 11〜17 · §3 の 7〜9 · §4-G）· それ以外は 2026-12-12 · 場所: Pi 4（アドレスは `hostname -I` で確認）· **トルクなし**
 
 実機のトルクを入れる確認はまだ一度もしていません。下の「未確認」はユーザー作業です。
-実機を動かす前の手順は `~/robot/so101-lab/docs/26_hand_tracking_teleop.md` とそのチェックリストです。
+実機を動かす前の手順は `~/robot/so101-lab/docs/26_hand_tracking_teleop.md`（カメラ）と `docs/28_quest_hand_teleop.md`（Quest 3）、そのチェックリストです。
 
 ## 1. 環境
 
@@ -17,14 +17,15 @@
 | torch / numpy | 2.7.1 / 2.2.6 |
 | aiohttp / pyyaml / rustypot | 3.14.5 / 6.0.4 / 1.16.0 |
 | opencv | opencv-python-headless 4.12.0.88 |
-| node（構文チェックのみ） | v24.20.0 |
+| node（構文チェックのみ） | v24.20.0（`~/.nvm/versions/node/v24.20.0/bin/node`。既定の PATH には無い） |
+| openssl（自己署名証明書の作成とテスト） | 3.0.13 |
 | 無いもの | `ffmpeg` · `v4l2-ctl` · `libGL.so.1` · `libEGL.so.1` · mediapipe · websockets · pytest |
 
 ## 2. 確認済み（Pi 上・トルクなし）
 
 | # | 項目 | 結果 | 再現 |
 |---|---|---|---|
-| 1 | 単体・結合テスト | **72 件 成功**（0.35 秒） | §4-A |
+| 1 | 単体・結合テスト | **111 件 成功**（フル実行を 2 回連続で。所要 35〜58 秒） | §4-A |
 | 2 | ブラウザ側スクリプトの構文 | 成功（`node --check`） | §4-B |
 | 3 | ページの配信 | `GET /` と `GET /web/app.js` が 200 | §4-C |
 | 4 | ドライラン（合成データ） | `engaged` で追従（受信 30fps）。`stale` → `no_hand` → 再び `engaged` → ESTOP で `disarmed` を確認 | §4-C |
@@ -34,8 +35,16 @@
 | 8 | 実機クラスの生成 | 存在しないポートを指定して生成 → キャリブレーションを読み、ポートを開く段階で `OSError` で止まる（想定どおり）。import + 生成に **30.2 秒**、最大 RSS **約 408MB** | §4-D |
 | 9 | 記録ファイルの再生 | `tools/replay_landmarks.py` のループ再生が 2 周目以降も 30.4fps で続いた | §4-E |
 | 10 | ハードウェアの同定（PING のみ） | 下の表 | §4-F |
+| 11 | WebXR 関節と MediaPipe の対応表 | 指先と手根骨の対応を関節名で照合（`test_xr.py`） | §4-A |
+| 12 | 仮想カメラへの投影 | 合成した 21 点を WebXR 関節にして戻すと、手のひらの特徴量 5 つが小数第 4 位まで一致。頭の pitch・roll・yaw・位置を変えても同じ | §4-A |
+| 13 | Quest のデッドマンスイッチ | 3 フレーム継続で有効、解除は即時、両手グーは無効、スイッチ側が消えたら解除、別の送信側は数え直し | §4-A · §4-G |
+| 14 | HTTPS | 自己署名証明書で `/xr` · `/state` · WebSocket が応答。平文 HTTP は拒否 | §4-A · §4-G |
+| 15 | Quest 経路のドライラン | 状態遷移は §4-G の表のとおり | §4-G |
+| 16 | 既存の MediaPipe 経路（HTTP・`lm` フレーム） | 変更後も `engaged`、受信 29fps | §4-C |
+| 17 | Quest ページのスクリプト | `node --check` が成功。**ブラウザでの動作は未確認** | §4-B |
+| 18 | 証明書ツールの権限 | 作るフォルダは 0700、鍵は 0600。すでにある緩いフォルダ（777 で確認）も 0700 にする。上書きには `--force` が要る。自動テストには含めず、`/tmp` に対して手動で確認 | §4-G |
 
-テストの内訳: `test_mapping.py`（角度・カール・腕の差分・設定の検証）· `test_wire.py`（形式・不正フレーム）· `test_pipeline.py`（状態機械・WebSocket・排他・ESTOP・再生）· `test_producer.py`（PC 用スクリプトの、MediaPipe によらない部分）。
+テストの内訳: `test_mapping.py`（角度・カール・腕の差分・設定の検証）· `test_wire.py`（形式・不正フレーム）· `test_pipeline.py`（状態機械・WebSocket・排他・ESTOP・再生）· `test_producer.py`（PC 用スクリプトの、MediaPipe によらない部分）· `test_wrist_layout.py`（手首のサーボ構成）· `test_xr.py`（関節の対応表・投影・ジェスチャー・`xr` フレームの受信・HTTPS、32 件）。
 
 ハードウェア（2026-12-12 · PING のみ · トルク指令なし）:
 
@@ -58,6 +67,9 @@
 | 4 | **`pc/producer_py.py` の MediaPipe 部分** | Pi では Python 版 MediaPipe が起動しない（§5） | PC / thor で `--source 0`。接続・再送・変換の部分はテスト済み |
 | 5 | スマホでの HTTPS（Tailscale Serve） | 未実施 | 任意。README §3-A |
 | 6 | BV100 の実機（ライブプレビューの有無、取り出し方法） | 実機未着手 | [research.md](research.md) §1 のチェックリスト |
+| 7 | **Quest 3 実機でのセッション**（自己署名証明書のページで WebXR が始まるか） | Quest はユーザーが装着して操作する装置。Pi からは確認できない | so101-lab `docs/28` Step 1。開かなければ `adb reverse tcp:8790 tcp:8790` と `http://localhost:8790/xr` |
+| 8 | **`immersive-ar`（パススルー）での手の追跡** | Meta の文書に AR セッションでの手の追跡の記載が無い | 同上。使えなければ「VR で開始」 |
+| 9 | Quest 3 の関節の fps とグーの閾値（`quest.fist_ratio`） | 文献の精度は Quest 2 の計測。閾値は合成の手で決めた値 | 同上。`/state` の `lm fps` と、握った・開いたときの `state` で調整 |
 
 ## 4. 再現コマンド
 
@@ -73,6 +85,7 @@
 
 ```bash
 node --check local_tools/hand_teleop/web/app.js
+node --check local_tools/hand_teleop/web/xr.js
 ```
 
 **C. ドライラン（合成データ）**
@@ -154,6 +167,43 @@ ls -la /dev/serial/by-id/
 ss -ltnp | grep -E ":(8000|8765|8790|8870) "      # 他の制御入口が止まっていることを確認
 ```
 
+**G. Quest 経路のドライラン（HTTPS・合成の WebXR 関節）**
+
+Quest もロボットも使いません。`tools/fake_xr_producer.py` が、もう一方の手をグーにした合成の WebXR 関節を 30fps で送ります（頭はゆっくり左右に動きます）。
+
+```bash
+# 証明書（1 回だけ。~/.config/hand_teleop/tls/ にできる。リポジトリの外）
+.venv/bin/python local_tools/hand_teleop/tools/make_tls_cert.py
+stat -c '%a %n' ~/.config/hand_teleop/tls ~/.config/hand_teleop/tls/key.pem    # 700 と 600
+# ターミナル 1（20 秒で自動終了）
+.venv/bin/python local_tools/hand_teleop/run_server.py --robot none --control arm_hand \
+  --config local_tools/hand_teleop/config/quest.yaml --duration 20 --quiet \
+  --tls-cert ~/.config/hand_teleop/tls/cert.pem --tls-key ~/.config/hand_teleop/tls/key.pem
+# ターミナル 2（12 秒）
+.venv/bin/python local_tools/hand_teleop/tools/fake_xr_producer.py wss://127.0.0.1:8790/ws --insecure \
+  --duration 12 --switch-off-at 4 --switch-off-for 0.5 --release-at 6 --pause-at 8 --pause-for 0.6 \
+  --garbage-at 3 --estop-at 10 --report-every 1
+# ターミナル 3
+curl -sk https://127.0.0.1:8790/state
+curl -sk -o /dev/null -w "%{http_code}\n" https://127.0.0.1:8790/xr    # 200
+curl -s  -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8790/state  # 000（平文は拒否）
+```
+
+2026-12-13 の実行結果。状態遷移はサーバの CSV ログ（`local_tools/logs/hand_teleop_20261213_010318.csv`）から読み、時刻は送信側の秒数に換算しました。
+
+| 送信側の時刻 | 起こったこと | サーバの状態 |
+|---|---|---|
+| 1.06 s | もう一方の手がグーになる（指定 1.0 s から 3 フレーム） | `engaged` |
+| 3.0 s | 不正なメッセージ 3 つ | `malformed: 3`。状態は変わらない |
+| 3.96 s | グーの手が見えなくなる（指定 4.0 s。換算の誤差は ±0.05 秒） | `idle`（即時） |
+| 4.55 s | グーの手が戻る（指定 4.5 s から 3 フレーム） | `engaged` |
+| 5.97 s | グーを開く（指定 6.0 s） | `idle`（即時） |
+| 8.23 s | フレームが途切れる（指定 8.0 s から） | `stale`（約 0.3 秒のウォッチドッグ） |
+| 8.60 s | フレームが再開する（指定 8.6 s） | `idle` |
+| 10.00 s | ESTOP（指定 10.0 s） | `disarmed` |
+
+そのほか: 受信 29fps · 制御ループ 29.3 回/秒 · `out_of_order: 0` · 追従中の手の位置 `palm_x` は 0.35〜0.75 を往復（頭が ±0.3 rad 動いても画像の中の手は動かない）· サーバの RSS 47,952 kB（HTTPS あり）。
+
 ## 5. Pi で起きたこと（記録）
 
 | できなかったこと | 状況 | 対応 |
@@ -163,5 +213,8 @@ ss -ltnp | grep -E ":(8000|8765|8790|8870) "      # 他の制御入口が止ま�
 | リプレイをループさせたら 2 周目が捨てられた | 同じタイムスタンプを再送したため、サーバが「古いフレーム」と判断した | 再送側でタイムスタンプを付け直す。`out_of_order` の回数を `/state` に出すようにした |
 | `replay_landmarks.py` を Ctrl+C で止めると Traceback が出た | 割り込みがイベントループの `select()` に当たり、コルーチン内の `except KeyboardInterrupt` に届かない | `main()` で受けて「中断しました」で終了するようにした（2026-12-12）。再現 §4-E |
 | 一時的な検証環境の後片付け | mediapipe / opencv-contrib の wheel（268MB）を uv のキャッシュに追加した | 削除済み。Pi の venv に mediapipe は入っていない |
+| 既存テスト `test_websocket_scenario` が 1 回だけ失敗（2026-12-13） | フル実行中に負荷（load average 3.5）がかかったとき、置き換えられた送信側の切断コードが 4001 でなく 1006 になった | 単独 5 回・フル 2 回の再実行では再現しませんでした。テストは変更していません。タイミングによる既存のばらつきです |
+| テストで見つかった: 別の送信側の最初のフレーム | ジェスチャーの数を変換のあとにリセットしていたため、前の送信側の数のまま追従を始めることがあった | ロック内で「リセット、順序の判定、変換」の順にした（`landmark_server._accept_xr`）。順序乱れで捨てるフレームは数に入らない |
+| `t` が数でないフレーム | 従来は比較の箇所で `TypeError` になり、その接続が切れていた | `malformed` として数えて捨てる（`landmark_server._t_sent_of`） |
 
 Pi の空きメモリは約 0.7〜0.9GB です。実機モード（約 0.4GB）は他の重い処理と併用しないでください。`~/.cache/uv` は 22GB 以上あります（この作業以前からの分が大半）。

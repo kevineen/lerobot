@@ -146,6 +146,18 @@ class PipelineTest(unittest.TestCase):
         curls = teleop.tick(sample(curl={"index": 1.0}), True, 0.01, PERIOD).curls
         self.assertAlmostEqual(curls["index"], 1.0, places=4)
 
+    def test_the_palm_still_comes_from_the_image_with_world_landmarks(self):
+        teleop, _ = make_teleop(curl_source="world")
+        fist = synth_hand(curl=dict.fromkeys(FINGERS, 1.0)) * 0.1  # hand-centred: it carries no position
+
+        def at(x):
+            return parse_frame(make_frame(synth_hand(aspect=640 / 480, palm=(x, 0.5)), world=fist, size=(640, 480)))
+
+        self.assertEqual(teleop.tick(at(0.5), True, 0.01, PERIOD).state, "engaged")
+        result = teleop.tick(at(0.6), True, 0.01, 2 * PERIOD)
+        self.assertAlmostEqual(result.palm.x, 0.6, places=3)
+        self.assertAlmostEqual(result.arm_targets["shoulder_pan"], 120 * (0.1 - 0.01), places=4)
+
 
 class BadArgumentsTest(unittest.TestCase):
     def test_rejects_unknown_control_and_source(self):

@@ -1,0 +1,11 @@
+{
+  "comment": "Good home pose for SO-102 + AmazingHand support test, recorded 2026-12-12. Raw counts in the servos' homed frame (depends on the calibration homing offsets; re-record after recalibration). See home_pose.md next to this file.",
+  "recorded": "2026-12-12",
+  "source_csv": "local_tools/logs/arm_support_test_20261212_034233.csv",
+  "shoulder_pan": 2086,
+  "shoulder_lift": 2783,
+  "elbow_flex": 1321,
+  "wrist_flex": 785,
+  "wrist_roll": 2204,
+  "note": "arm_support_test.py applies shoulder_lift/elbow_flex/wrist_flex only; shoulder_pan and wrist_roll are never moved by the test."
+}

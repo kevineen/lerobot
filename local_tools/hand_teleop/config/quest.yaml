@@ -1,0 +1,29 @@
+# Quest 3（WebXR ハンドトラッキング）で動かすときのマッピング設定。既定 (default.yaml) との違いは指カールの取り方と quest: の部分です。
+#   run_server.py --config local_tools/hand_teleop/config/quest.yaml --tls-cert <証明書> --tls-key <秘密鍵>
+# 使い方は ../README.md の「Quest 3 で動かす」、仕組みは ../docs/design.md §6。
+
+fingers:
+  # Quest は関節をメートル単位で送ってくるので、指の角度は world ランドマーク（実距離）から出します。
+  # 手がカメラを向いて指が短く見えるようなときも、角度は正しく出ます。
+  curl_angle_min: 20     # これ以下は完全に開
+  curl_angle_max: 160    # これ以上は完全に閉
+  curl_source: world
+  smooth_tau_s: 0.08     # 指カールのローパス時定 [s]
+  max_step: 0.12         # 1 制御ティック（30Hz）あたりの指カール最大変化量
+
+arm:
+  # 既定と同じ差分方式。手の位置はヘッドセットの「頭の向き（左右のみ）」を基準にした仮想カメラの画像上で見ます。
+  # 既定の符号・ゲインは実機未確認です。1 軸ずつ確かめてから使ってください（README §4）。
+  pan:   {gain: 120, sign: 1, max_delta: 40, deadzone: 0.01}
+  lift:  {gain: 120, sign: 1, max_delta: 30, deadzone: 0.01}
+  reach: {gain: 120, sign: 1, max_delta: 30, deadzone: 0.02}
+  pitch: {gain: 0,   sign: 1, max_delta: 20, deadzone: 0.05}
+  roll:  {gain: 35,  sign: 1, max_delta: 40, deadzone: 0.03}
+  smooth_tau_s: 0.10
+
+quest:
+  engage: other_fist      # デッドマンスイッチ。other_fist = もう一方の手がグーの間だけ動く / other_pinch = もう一方の手がピンチ（親指と人差し指）の間だけ動く / off = Quest では切り替えない（別のスイッチが control メッセージを送る）
+  hfov_deg: 90            # 仮想カメラの水平画角。広いほど手の動きに対する腕の動きが小さくなります
+  fist_ratio: 0.7         # グーとみなす閾値: 指先から手のひら中心までの距離が「手首から手のひら中心まで」のこの倍数以下。Quest 3 実機では未確認
+  pinch_m: 0.025          # ピンチとみなす閾値: 親指の先と人差し指の先の距離 [m]
+  engage_frames: 3        # ジェスチャーが何フレーム続いたら追従を始めるか。解除は即時

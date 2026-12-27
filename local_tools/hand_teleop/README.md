@@ -2,24 +2,28 @@
 
 カメラに映した手を MediaPipe で追跡し、**指 4 本 → AmazingHand**、**手のひらの動き → SO-102 の腕 5 軸**に反映します。
 Seeed Wiki の「MediaPipe Hand Tracking Demo」（指だけ）に、腕の操作と安全策を足したものです。
+送信側は Quest 3 のブラウザ（WebXR ハンドトラッキング）にもできます（§3-D）。どちらも Pi 側の変換先は同じ 21 点で、安全策は共通です。
 
 ```text
-映像ソース               MediaPipe の実行場所              Pi 4（ポート 8790）                実機
+入力                    認識・変換の場所                     Pi 4（ポート 8790）                実機
 PC の Web カメラ   ─┐
 スマホ カメラ       ├─ ブラウザ（web/index.html）  ─┐
 PC/thor のカメラ    ├─ Python（pc/producer_py.py） ─┼→ WebSocket → run_server.py ─→ SO-102 腕（5 軸）
 BV100・スマホの録画 ─┘                                   ランドマーク    マッピング + 安全策 ─→ AmazingHand（指 4 本）
+Quest 3 のブラウザ ─── WebXR（web/xr.html、HTTPS）──┘  （25 関節は xr.py が 21 点へ変換）
 ```
 
 - **Pi には MediaPipe は不要**です。Pi は手の関節点（21 点）を受け取ってロボットを動かすだけです。
-- 映像ソース・推論場所・モデルは差し替えられます。Pi 側は「関節点を WebSocket で送る」ものなら何でも受け付けます（形式: `wire.py`）。
+- **Quest 3 はカメラも推論も不要**です。ヘッドセットが関節を測り、ページはそれを送るだけです。
+- 映像ソース・推論場所・モデルは差し替えられます。Pi 側は「関節点を WebSocket で送る」ものなら何でも受け付けます（形式: `wire.py`）。Quest の WebXR 関節は `xr.py` が 21 点へ変えます。
 
 | 知りたいこと | 文書 |
 |---|---|
 | 動かし方・調整のしかた | 本文 |
 | 仕組み（状態遷移、メッセージ形式、マッピングの式、安全策の全体） | [docs/design.md](docs/design.md) |
 | どこまで確認していて、何が未確認か。再現コマンド | [docs/verification.md](docs/verification.md) |
-| BV100 は使えるか、SuperDex は使えるか、Quest 3 への置き換え | [docs/research.md](docs/research.md) |
+| BV100 は使えるか、SuperDex は使えるか、Quest 3 への置き換え | [docs/research.md](docs/research.md) §1〜§5 |
+| 入力方式の比較と商用利用（カメラ / Quest 3 / RTMPose / SuperDex） | [docs/research.md](docs/research.md) §9 |
 | ラボの手順書・独占ルール（他の操作ツールとの併用禁止など） | `~/robot/so101-lab/docs/26_hand_tracking_teleop.md` |
 
 ## 場所
@@ -34,13 +38,18 @@ BV100・スマホの録画 ─┘                                   ランドマ
 | `robot_io.py` | ロボット接続。`none` = ドライラン、`so102_amazing_hand` = 実機 |
 | `landmark_server.py` | aiohttp の Web / WebSocket サーバ |
 | `wire.py` | メッセージ形式（すべての送信側がこれに合わせる） |
+| `xr.py` | Quest の WebXR 関節（25 個）を 21 点へ変え、デッドマンスイッチ（もう一方の手のグー）を判定する（純関数） |
 | `synth.py` | テスト用の合成ランドマーク |
 | `web/index.html` + `web/app.js` | ブラウザ側（MediaPipe はブラウザで動く） |
+| `web/xr.html` + `web/xr.js` | Quest 3 のブラウザで開くページ。WebXR の関節と頭の位置を送るだけ（第三者スクリプトなし） |
 | `pc/producer_py.py` | PC / thor 用の Python 送信側（使い方は `pc/README.md`） |
 | `config/default.yaml` | ゲイン・符号・角度範囲。書き換えて再起動すれば反映 |
+| `config/quest.yaml` | Quest 用の設定（`curl_source: world` と `quest:` の既定値）。腕は既定と同じ |
 | `tools/fake_producer.py` | カメラなしで試すための合成データ |
+| `tools/fake_xr_producer.py` | Quest なしで試すための合成 WebXR 関節 |
+| `tools/make_tls_cert.py` | Quest がページを開くのに必要な自己署名証明書を `~/.config/hand_teleop/tls/` に作る |
 | `tools/replay_landmarks.py` | 記録した関節点列を Pi から再送 |
-| `tests/` | `unittest`（78 テスト） |
+| `tests/` | `unittest`（111 テスト） |
 
 ## 1. まずドライランで試す（ロボットなし・何も接続しない）
 
@@ -139,6 +148,50 @@ tailscale serve --bg --https=443 http://127.0.0.1:8790
 
 実機で確認する項目は [docs/research.md](docs/research.md) §1 にあります（未着手）。
 
+### D. Quest 3（WebXR ハンドトラッキング）
+
+コントローラーもカメラも要りません。Quest のブラウザが手の関節を測り、このページはそれを Pi へ送ります。変換と安全策は Pi 側にあるので、ロボットの動き方は MediaPipe 版と同じです。指の角度は関節の実距離から出します。
+
+WebXR は HTTPS でないと動きません。証明書を 1 回だけ作ります（Pi の `~/.config/hand_teleop/tls/` に置きます。リポジトリの外です）:
+
+```bash
+cd ~/robot/lerobot-soarm-amazinghand
+.venv/bin/python local_tools/hand_teleop/tools/make_tls_cert.py
+```
+
+起動（まずはドライラン。実機のときは §2 の起動コマンドに、下の `--config` と証明書の 2 行を足します）:
+
+```bash
+cd ~/robot/lerobot-soarm-amazinghand
+.venv/bin/python local_tools/hand_teleop/run_server.py \
+  --robot none --control arm_hand \
+  --config local_tools/hand_teleop/config/quest.yaml \
+  --tls-cert ~/.config/hand_teleop/tls/cert.pem --tls-key ~/.config/hand_teleop/tls/key.pem
+```
+
+1. Quest の設定で手の追跡（Hand and body tracking）をオンにし、コントローラーを置きます。
+2. Quest の **Meta Quest Browser** で、起動画面に表示された `https://<Pi の IP>:8790/xr` を開きます。
+3. 証明書の警告が出たら受理します（自己署名のためです）。
+4. 「AR で開始」を押します。開かないときは「VR で開始」を試します。
+5. 両手をヘッドセットの前に出し、**動かす方ではない手を握ります**。握っている間だけ `engaged` になります。離すか、どちらかの手が見えなくなると、その場で保持します。
+6. ヘッドセットを外すか Quest のメニューで終わります。外すとロボットは保持します。
+
+- 追従が始まると上昇する音、外れると下降する音が鳴ります。
+- **左手の手のひらを上に向けて親指と人差し指をつなぐと Quest のメニュー**になり、セッションが終わります。
+- 腕の動きは頭の向き（左右のみ）を基準に見ます。見上げたり傾けたりしても、手は画像の中で動きません。
+- 腕のゲインと符号は MediaPipe 版と同じ設定方法です（§4）。
+- HTTPS で起動しているときは、PC のブラウザ用ページも `https://localhost:8790/` になります（SSH 転送では証明書の警告が出ます）。MediaPipe 版だけを使うときは `--tls-cert` と `--tls-key` を付けずに起動します。
+- Quest が自己署名証明書のページでセッションを開けないときは、PC から USB で `adb reverse tcp:8790 tcp:8790` を実行し、Quest で `http://localhost:8790/xr` を開く方法があります（localhost は HTTPS が不要）。**この方法は未確認**です。
+
+Quest なしで確かめる（合成の WebXR 関節。もう一方の手が 1 秒からグーになり、8 秒で開きます）:
+
+```bash
+.venv/bin/python local_tools/hand_teleop/tools/fake_xr_producer.py ws://127.0.0.1:8790/ws --release-at 8
+# HTTPS で起動したサーバへは wss://127.0.0.1:8790/ws --insecure
+```
+
+**Quest 3 の実機ではまだ確認していません**（`docs/verification.md` §3）。
+
 ## 4. 調整（`config/default.yaml`）
 
 **指**: `curl_angle_min` / `curl_angle_max` は「開」「閉」とみなす曲がり角です。閉じきるのに手前で止まるなら `curl_angle_max` を下げ、開いても少し閉じるなら `curl_angle_min` を上げます。
@@ -164,6 +217,7 @@ ENGAGE を押した瞬間の手の位置と腕の角度が基準になります�
 ## 5. 安全策
 
 - **デッドマンスイッチ**: ENGAGE を押している間だけ動く。ブラウザのフォーカスが外れたら離した扱い
+- **Quest のデッドマンスイッチ**: もう一方の手がグーの間だけ動く。ジェスチャーは 3 フレーム続いてから有効（`quest.engage_frames`）、解除は即時。両手が見えていないときは動かない（`xr.py`）
 - **ウォッチドッグ**: 関節点が 0.3 秒途切れたら保持（`--stale-s`）
 - **速度制限**: 腕は `max_relative_target`（既定 2）で 1 ティックの移動量を制限。指は平滑化 + 変化量上限
 - **ESTOP**: ブラウザの「停止」/ `Esc` / `S`、または `producer_py.py` の `Esc` / `S`。Pi のコンソールで Enter するまで再開しません。**トルクは切れません**（保持だけ）。トルクが切れるのは終了時です
@@ -171,11 +225,11 @@ ENGAGE を押した瞬間の手の位置と腕の角度が基準になります�
 - **送れないデータは無視**: 形式が不正なフレームは捨てて数を記録（`/state` で確認）
 - ポートは **8790**（Wiki の 8765 は Web Remote と衝突するため）
 
-## 6. 確認状況（2026-12-12・トルクなし）
+## 6. 確認状況（2026-12-13・トルクなし）
 
-**確認済み**: テスト 78 件 · ドライラン（追従・途切れ保持・手なし保持・ESTOP・不正フレーム排除・producer の排他）· ページの配信 · 記録ファイルのループ再生 · ドライラン時のメモリ約 47MB（実機モードは torch 込みで約 0.4GB）
+**確認済み**: テスト 111 件 · ドライラン（追従・途切れ保持・手なし保持・ESTOP・不正フレーム排除・producer の排他）· ページの配信 · 記録ファイルのループ再生 · Quest 経路のドライラン（HTTPS、合成の WebXR 関節でグーによる追従・即時解除・途切れ保持・ESTOP）· ドライラン時のメモリ約 47MB（実機モードは torch 込みで約 0.4GB）
 
-**未確認（ユーザー作業）**: **実機の動作**（指の向き・範囲、腕の符号・ゲイン）· **ブラウザでカメラを使った実際の追跡** · **`pc/producer_py.py` の MediaPipe 部分**（Pi では Python 版 MediaPipe が動きません。PC / thor での確認が必要）
+**未確認（ユーザー作業）**: **実機の動作**（指の向き・範囲、腕の符号・ゲイン）· **ブラウザでカメラを使った実際の追跡** · **`pc/producer_py.py` の MediaPipe 部分**（Pi では Python 版 MediaPipe が動きません。PC / thor での確認が必要）· **Quest 3 の実機**（自己署名証明書のページでセッションが開けるか、AR で手の追跡が使えるか、グーの閾値、関節の fps）
 
 数値と再現コマンドは [docs/verification.md](docs/verification.md)、出典とライセンスは [docs/research.md](docs/research.md) §7 です。
 

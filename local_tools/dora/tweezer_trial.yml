@@ -1,0 +1,51 @@
+# Tweezer pick trial as a dora dataflow on one machine (the Pi): simulated hardware and sim2rl's mock agent.
+#
+#   export PATH="$HOME/.dora/bin:$PATH"
+#   cd ~/robot/lerobot-soarm-amazinghand
+#   dora run local_tools/dora/tweezer_trial.yml --stop-after 100s --log-level stdout
+#
+# robot_node  the SO-102 + AmazingHand (here fake_hardware.py), with the message contract of sim2rl's sim_node
+# agent_node  sim2rl's decision node, unchanged. The mock agent picks an option at random (it does not look at
+#             the image), which is all this smoke test needs. Jev-Omni on a GPU host is JEVA_MOCK "0",
+#             JEVA_AGENT "jev-omni", DORA_USE_IMAGE "1" there, with sim2rl's viz extra for the image decoding
+#             -- and a second machine (dora cluster), not this file
+# demo_node   sends "skill tweezer_pick" every 30 s, so trials start without anyone typing
+#
+# Records of the dry run: /tmp/tweezer_trial_dora/dryrun_<timestamp>/ (trials.jsonl, events.jsonl, images).
+
+# ノードの path / args はこのファイルのディレクトリ (local_tools/dora) から見た相対パス (dora run はデータフローファイルのあるフォルダを作業ディレクトリにする)
+
+nodes:
+  - id: robot
+    path: ../../.venv-dora/bin/python
+    args: ../robot_node.py
+    inputs:
+      command: agent/command
+      demo_command: demo/command
+      decision: agent/decision
+      tick: dora/timer/millis/1000 # flushes what the trial thread produced; the node sends nothing unasked
+    outputs: [state, image, image_front, image_wrist, log, events]
+    env:
+      ROBOT_DRY_RUN: "1"
+      ROBOT_OUT: /tmp/tweezer_trial_dora
+
+  - id: agent
+    path: ../../../sim2rl/.venv/bin/python
+    args: "-m sim2rl.dora_nodes.agent_node"
+    inputs:
+      state: robot/state
+      image: robot/image
+    outputs: [command, decision]
+    env:
+      JEVA_MOCK: "1"
+      JEVA_MAX_STEPS: "0" # the arm counts 20 sampler cycles a second: the default 400 would end decisions after 20 s
+      DORA_USE_IMAGE: "1"
+
+  - id: demo
+    path: ../../../sim2rl/.venv/bin/python
+    args: "-m sim2rl.dora_nodes.demo_node"
+    inputs:
+      tick: dora/timer/millis/30000
+    outputs: [command]
+    env:
+      DORA_SCRIPT: "skill tweezer_pick"
