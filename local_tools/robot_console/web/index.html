@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SO-102 + AmazingHand console</title>
+<style>
+  :root {
+    --bg: #12141a; --panel: #1a1e27; --line: #2a3040; --text: #d8dce6;
+    --muted: #8a92a6; --accent: #4da3ff; --ok: #38b26a; --warn: #e0a23c; --danger: #e05252;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--muted); }
+  .chip.on { color: var(--ok); border-color: var(--ok); }
+  .chip.off { color: var(--danger); border-color: var(--danger); }
+  .errbar { background: #3a1e22; color: #ffb3b3; border-bottom: 1px solid var(--danger); padding: 8px 16px; }
+  .toast { position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--warn); border-radius: 8px; padding: 8px 14px; max-width: 480px; }
+  main { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(420px, 2fr); gap: 14px; padding: 14px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; align-self: start; }
+  .panel h2 { font-size: 14px; margin: 0 0 10px; color: var(--accent); }
+  .panel h2 .muted { font-weight: normal; font-size: 12px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  #measureLog { white-space: pre-line; }
+  #rawLine { font-size: 13px; user-select: all; cursor: copy; }
+  #servoOut { white-space: pre-line; font-family: monospace; font-size: 11px; }
+  #cam { width: 100%; border-radius: 6px; background: #000; display: block; }
+  .safety { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { background: #242a38; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.danger { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: bold; }
+  button.mini { padding: 2px 8px; font-size: 12px; }
+  button.rec.active { border-color: var(--warn); color: var(--warn); }
+  .jrow { border-top: 1px solid var(--line); padding: 8px 0; }
+  .jrow:first-child { border-top: none; }
+  .jhead { display: flex; justify-content: space-between; gap: 8px; }
+  .jname { font-weight: bold; font-size: 17px; }
+  .jname .jpname { font-weight: normal; color: var(--text); margin-left: 8px; }
+  .jhint { color: var(--muted); font-size: 13px; }
+  .jp { color: var(--muted); font-size: 14px; }
+  .jslider { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+  .jslider input[type="range"] { flex: 1; appearance: none; -webkit-appearance: none; height: 8px; border-radius: 4px; background: #2a3140; outline: none; margin: 8px 0; }
+  .jslider input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); border: 2px solid #0b0d12; cursor: pointer; }
+  .jslider input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); border: 2px solid #0b0d12; cursor: pointer; }
+  .jv { min-width: 150px; text-align: right; font-variant-numeric: tabular-nums; font-size: 15px; }
+  .jraw { display: flex; align-items: center; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+  .jraw label { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .jraw input { width: 90px; background: #10131a; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font-size: 16px; text-align: right; font-variant-numeric: tabular-nums; }
+  .jlimits { display: flex; align-items: center; gap: 6px; margin-top: 2px; flex-wrap: wrap; }
+  .jlimits label { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 4px; }
+  .jlimits input { width: 70px; background: #10131a; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font-size: 12px; }
+  .frow { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+  .frow .jname { width: 64px; }
+  .frow input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .frow .jv { width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
+  select, .mrow input { background: #10131a; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font-size: 13px; }
+  .mrow { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+  .mrow .mname { width: 170px; }
+  .mrow input { width: 84px; text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SO-102 + AmazingHand console</h1>
+  <div class="chips">
+    <span id="chipRobot" class="chip">–</span>
+    <span id="chipConn" class="chip">未接続</span>
+    <span id="chipTorque" class="chip">トルク OFF</span>
+    <span id="chipEstop" class="chip off" hidden>ESTOP</span>
+    <span id="chipCam" class="chip">カメラ –</span>
+  </div>
+</header>
+<div id="errbar" class="errbar" hidden></div>
+<div id="toast" class="toast" hidden></div>
+<main>
+  <div style="display:flex; flex-direction:column; gap:14px;">
+    <section class="panel">
+      <h2>カメラ</h2>
+      <img id="cam" alt="Pi camera" hidden>
+      <div id="camOff" class="muted">カメラは無効です（--no-camera 指定かデバイス未検出）</div>
+    </section>
+    <section class="panel">
+      <h2>安全</h2>
+      <div class="safety">
+        <button id="torqueBtn">トルク ON</button>
+        <button id="homeBtn">ホームへ移動</button>
+        <button id="homeSaveBtn" class="mini">現在をホームに保存</button>
+        <button id="parkBtn">折りたたみ位置へ</button>
+        <button id="parkSaveBtn" class="mini">現在を折りたたみ位置に保存</button>
+        <button id="estopBtn" class="danger">ESTOP</button>
+        <button id="clearBtn" hidden>ESTOP 解除</button>
+      </div>
+      <div class="mrow" style="margin-top:8px">
+        <span class="mname">速度 <span class="muted">目標の 1 tick あたりの移動量</span></span>
+        <select id="speedSel"></select>
+        <span id="speedNote" class="muted"></span>
+      </div>
+      <div id="volts" class="muted">サーボ電圧: –</div>
+      <div id="amps" class="muted">電流 [A]: –</div>
+      <div id="temps" class="muted">サーボ温度 [°C]: –</div>
+      <div class="mrow">
+        <button id="servoBtn" class="mini">サーボ設定を読む</button>
+        <button id="servoCopyBtn" class="mini">設定をコピー</button>
+        <span class="muted">P/D ゲイン・Goal_Velocity・トルク制限・位置制限・負荷 (読み取りの瞬間)</span>
+      </div>
+      <div class="mrow">
+        <span class="mname">P ゲイン <span class="muted">fork は 16 (既定の半分)。重いハンドの下で lift・肘が持ち上がらない</span></span>
+        <button id="pGainLiftBtn" class="mini">lift を 32 に</button>
+        <button id="pGainElbowBtn" class="mini">肘 を 32 に</button>
+        <button id="pGainResetBtn" class="mini">元に戻す</button>
+      </div>
+      <div id="servoOut" class="muted"></div>
+      <p class="muted">トルク ON は現在位置を保持してから有効化します（跳ねません）。キャリブレーション範囲の端から 50 counts まで外にある関節は範囲の端へ引き寄せ、それより外にあると拒否します（手で範囲の内側に置いてから）。「ホームへ移動」とスライダーは「速度」のペースで動きます（目標は毎 tick この量だけ進み、現在位置より一定以上先に行きません）。通信が途絶したときは目標を解除し、回復しても自動では動きません（「ホームへ移動」かスライダーで再開）。電圧が 10.5V 未満になると動きを止めてその場で保持し、2 秒続くとトルクを切ります。サーボ温度が 60°C を超えても動きを止め（70°C でトルク OFF）、60°C を超えている間はトルク ON できません。目標が現在位置より先にあるのに 3 秒動かなかった関節は、その場で保持に切り替わります。「ホームへ移動」では手首の回転は腕が付いてから最後に行います。ESTOP（Esc キー）で両バスのトルクを切ります。再開は「ESTOP 解除」→「トルク ON」の 2 段階。実機では腕を支えられる人がそばにいること。</p>
+    </section>
+    <section class="panel">
+      <h2>姿勢チェック <span class="muted">FK（MJCF）と定規</span></h2>
+      <div id="fkNow" class="muted">FK: –</div>
+      <div class="mrow">
+        <span class="mname">raw 値 <span class="muted">pan, lift, elbow, flex, roll</span></span>
+        <code id="rawLine" title="クリックで全体を選択">–</code>
+        <button id="copyRaw" class="mini">クリップボードへコピー</button>
+      </div>
+      <div class="mrow">
+        <span class="mname">指先 <span class="muted">指をまっすぐに</span></span>
+        <input id="measureTip" type="number" step="0.1" placeholder="cm">
+        <button id="recordTip" class="mini">測定値を記録</button>
+      </div>
+      <div class="mrow">
+        <span class="mname">手の付け根の板</span>
+        <input id="measureWrist" type="number" step="0.1" placeholder="cm">
+        <button id="recordWrist" class="mini">測定値を記録</button>
+      </div>
+      <div id="measureOut" class="muted">記録された測定値: –</div>
+      <p class="muted">いまの姿勢のまま (トルク ON で保持中でも可) 机から定規で測った高さを入力して記録します。すべての記録は raw 値と一緒に <code>local_tools/logs/fk_ruler_&lt;日付&gt;.json</code> に入り、FK の合わせ直しに使います。保存したホームの姿勢で記録すると、floor_limits.py --apply の定規確認にも使われます (FK との差が 5 cm 以内なら一致)。
+      「クリップボードへコピー」は raw 値 5 個を <code>1986,2240,1563,1848,77</code> の形でコピーします (指先・付け根の欄に数値があれば後ろに付けます。机の面より下はマイナス)。</p>
+      <div id="measureLog" class="muted"></div>
+    </section>
+    <section class="panel">
+      <h2>指 <span class="muted">0=開 100=閉</span></h2>
+      <div id="fingers"></div>
+    </section>
+  </div>
+  <section class="panel">
+    <h2>関節 <span class="muted">正規化 −100..100・ソフト制限でクランプ。記録はトルク OFF で手で端まで動かしてから</span></h2>
+    <div id="joints"></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

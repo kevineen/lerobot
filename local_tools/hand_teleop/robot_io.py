@@ -105,7 +105,9 @@ class ForkSink:
         self.wrist_layout = wrist_layout
         self.robot = None
 
-    def connect(self) -> None:
+    def make_robot(self):
+        """The fork's robot object, built but not connected (the console patches its torque
+        handling between this and connect())."""
         from lerobot.robots.so_amazing_hand.so102_amazing_hand import (
             SO102AmazingHandFollower,
             SO102AmazingHandFollowerConfig,
@@ -118,7 +120,10 @@ class ForkSink:
             max_relative_target=self.max_relative_target,
             wrist_layout=self.wrist_layout,
         )
-        self.robot = _fingers_class(SO102AmazingHandFollower)(config)
+        return _fingers_class(SO102AmazingHandFollower)(config)
+
+    def connect(self) -> None:
+        self.robot = self.make_robot()
         # Torque stays off while the motors are configured, then the arm holds its pose and the hand opens.
         self.robot.connect()
 

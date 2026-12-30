@@ -69,8 +69,20 @@ class SO102AmazingHandFollower(SO101AmazingHandFollower):
 
     def configure(self) -> None:
         # Hold the arm and the fingers where they are before torque is enabled: after a power cycle the
-        # goal position of the servos is 0, and they would run to it as soon as torque is on.
-        self.bus.sync_write("Goal_Position", self.bus.sync_read("Present_Position", normalize=False), normalize=False)
+        # goal position of the servos is 0, and they would run to it as soon as torque is on. The hold is
+        # verified by a read-back with one retry — a hold write that silently failed (dropped status
+        # packet) would let the servos run to their stale goals the moment the parent configure()'s
+        # torque-disabled block re-enables torque.
+        present = self.bus.sync_read("Present_Position", normalize=False)
+        goals = None
+        for _attempt in (1, 2):
+            self.bus.sync_write("Goal_Position", present, normalize=False)
+            goals = self.bus.sync_read("Goal_Position", normalize=False)
+            if all(int(goals[motor]) == int(value) for motor, value in present.items()):
+                break
+        else:
+            unmoved = [motor for motor, value in present.items() if int(goals[motor]) != int(value)]
+            raise RuntimeError(f"Failed to hold the present pose before enabling torque on: {unmoved}")
         servo_ids = list(range(1, 9))
         self.hand.sync_write_goal_speed(servo_ids, [self.MaxSpeed] * 8)
         self.hand.sync_write_goal_position(servo_ids, self.hand.sync_read_present_position(servo_ids))

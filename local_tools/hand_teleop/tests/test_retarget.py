@@ -6,6 +6,7 @@ units and frames need numpy only. The rest needs sim2rl's kin files, mujoco and 
 (requirements-pi.txt) and is skipped where they are missing.
 """
 
+import json
 import math
 import os
 import sys
@@ -78,6 +79,84 @@ class UnitsTest(unittest.TestCase):
         np.testing.assert_allclose(self.units.counts_to_normalized(low), -100.0)
         np.testing.assert_allclose(self.units.counts_to_normalized(high), 100.0)
         np.testing.assert_allclose(self.units.counts_to_normalized(low - 500), -100.0)
+
+    # The homing frame of the table (F-20261230-01): mount.json's counts are recorded with the servos
+    # homed at ARM_HOMING (2026-12-30 06:10 UTC). A later homing moves every reading by the difference
+    # of the offsets, and the table has to be moved along (ArmUnits.from_mount) or it reads another pose.
+    ARM_HOMING = {"shoulder_pan": 1277, "shoulder_lift": 1456, "elbow_flex": -711, "wrist_flex": 961, "wrist_roll": 971}
+    #: A made-up later homing: its offsets are ARM_HOMING + SHIFT, and a pose then reads old - SHIFT.
+    ARM_HOMING_NEXT = {
+        "shoulder_pan": 1257,
+        "shoulder_lift": 1006,
+        "elbow_flex": -311,
+        "wrist_flex": 1985,
+        "wrist_roll": 1011,
+    }
+    SHIFT = {"shoulder_pan": -20, "shoulder_lift": -450, "elbow_flex": 400, "wrist_flex": 1024, "wrist_roll": 40}
+
+    def test_mount_json_records_its_homing_frame(self):
+        self.assertEqual(self.mount["joint_map"]["homing_frame"]["homing_offsets"], self.ARM_HOMING)
+
+    def test_moved_table_keeps_the_recorded_poses(self):
+        """Re-homed servos (a pose reads new = old - shift): the moved table reads the same pose as the same angle."""
+        home = self.mount["poses"]["home"]
+        moved = ArmUnits.from_mount(self.mount, homing_offsets=self.ARM_HOMING_NEXT)
+        new_counts = [(home["raw_counts"][j] - self.SHIFT[j]) % 4096 for j in ARM_JOINTS]
+        model_deg = np.degrees(moved.counts_to_model(new_counts))
+        expected = np.array([home["model_deg"][j] for j in ARM_JOINTS])
+        np.testing.assert_allclose((model_deg - expected + 180.0) % 360.0 - 180.0, 0.0, atol=1.0)
+        self.assertEqual(moved.homing_offsets, self.ARM_HOMING_NEXT)
+        self.assertIsNone(self.units.homing_offsets)  # unmoved: the recorded frame
+
+    def test_a_table_left_in_its_old_frame_reads_another_pose(self):
+        """The home pose read after the later homing, through the unmoved table: the lift is 39.6 deg
+        off and the elbow 35.2 (F-20261230-01); the moved table reads the recorded pose."""
+        home = self.mount["poses"]["home"]
+        counts = [(home["raw_counts"][j] - self.SHIFT[j]) % 4096 for j in ARM_JOINTS]
+        stale = np.degrees(self.units.counts_to_model(counts))
+        moved = np.degrees(ArmUnits.from_mount(self.mount, homing_offsets=self.ARM_HOMING_NEXT).counts_to_model(counts))
+        self.assertAlmostEqual(float(stale[1] - moved[1]), -39.6, delta=0.1)
+        self.assertAlmostEqual(float(stale[2] - moved[2]), 35.2, delta=0.1)
+        expected = [home["model_deg"][j] for j in ARM_JOINTS]
+        np.testing.assert_allclose((moved - expected + 180.0) % 360.0 - 180.0, 0.0, atol=1.0)
+
+    def test_moved_ranges_wrap_around_the_turn(self):
+        """The moved flex range lands across 0/4095 ([3966, 6272] = 3966..4095 and 0..2176): inside
+        values round-trip, the gap clips to the nearer end, and every count comes back on 0..4095.
+        The other ranges clip as before."""
+        moved = ArmUnits.from_mount(self.mount, homing_offsets=self.ARM_HOMING_NEXT)
+        flex = ARM_JOINTS.index("wrist_flex")
+        self.assertGreater(moved.range_max[flex], 4095)
+        others = [i for i, j in enumerate(ARM_JOINTS) if j not in ("wrist_flex", "wrist_roll")]
+        self.assertTrue(np.all(moved.range_max[others] <= 4095))  # only the moved flex and the full-turn roll run past 4095
+        mid = np.full(5, 2000.0)
+        mid[flex] = 100.0  # inside [3966, 6272]: 100 is 4196 on the arc
+        back = moved.normalized_to_counts(moved.counts_to_normalized(mid))
+        np.testing.assert_allclose(back, mid, atol=1e-6)
+        in_gap = np.full(5, 2000.0)
+        in_gap[flex] = 3000.0  # the gap (2176..3966), nearer its max end (2176) than its min end (3966)
+        self.assertAlmostEqual(float(moved.counts_to_normalized(in_gap)[flex]), 100.0)
+        in_gap[flex] = 3400.0  # the gap, nearer its min end
+        self.assertAlmostEqual(float(moved.counts_to_normalized(in_gap)[flex]), -100.0)
+        home = np.array([self.mount["poses"]["home"]["raw_counts"][j] for j in ARM_JOINTS], dtype=float)
+        counts = moved.model_to_counts(moved.counts_to_model(home))
+        self.assertTrue(np.all((counts >= 0) & (counts < 4096)))
+        np.testing.assert_allclose(counts, home, atol=1e-6)
+
+    def test_the_clip_range_follows_the_calibration(self):
+        units = ArmUnits.from_mount(self.mount, homing_offsets=self.ARM_HOMING_NEXT, limits={j: (100, 4000) for j in ARM_JOINTS})
+        np.testing.assert_allclose(units.range_min, 100.0)
+        np.testing.assert_allclose(units.range_max, 4000.0)
+        np.testing.assert_allclose(units.counts_to_normalized(2050.0), 0.0)
+        np.testing.assert_allclose(units.counts_to_normalized(50.0), -100.0)  # 50 is below the min end
+
+    def test_a_table_without_its_recorded_frame_cannot_be_moved(self):
+        mount = json.loads(json.dumps(self.mount))
+        del mount["joint_map"]["homing_frame"]
+        with self.assertRaises(ValueError):
+            ArmUnits.from_mount(mount, homing_offsets=self.ARM_HOMING_NEXT)
+        with self.assertRaises(ValueError):
+            ArmUnits.from_mount(self.mount, homing_offsets={"shoulder_pan": 0})
 
     def test_hand_units(self):
         motors = np.arange(8) * 10.0 - 35.0

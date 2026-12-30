@@ -7,6 +7,13 @@ normalize=False (homing applied; `raw_counts` in mount.json) <-> lerobot's norma
     mount.json:   model_deg = sign * raw_deg + offset_deg,   raw_deg = raw_counts * 360 / 4096
     lerobot:      norm = (counts - range_min) / (range_max - range_min) * 200 - 100
 
+The raw counts of the mount.json table belong to the homing frame the servos were in when the
+table was recorded (`joint_map.homing_frame`). A Feetech servo reports Present_Position =
+Actual_Position - Homing_Offset, so the same pose reads differently after every re-homing and the
+table has to be moved into the current frame (`ArmUnits.from_mount(..., homing_offsets=...)`).
+A floor-limit box computed with the table left in its old frame let the arm hit the table
+(so101-lab design_notes F-20261230-01).
+
 Hand: MJCF motor degrees <-> the fork's servo angles (see HandUnits).
 """
 
@@ -26,39 +33,93 @@ def deg_to_counts(deg) -> np.ndarray:
 
 
 class ArmUnits:
-    """The five arm joints in the three units. The tables come from mount.json `joint_map`."""
+    """The five arm joints in the three units. The tables come from mount.json `joint_map`.
+
+    `range_min` / `range_max` are the clip limits in raw counts. A range may run past 4095 —
+    `from_mount` makes one when a recorded range is moved across 0/4095 — and the clipping
+    then treats the counts as positions on the circle of one turn.
+    """
 
     def __init__(self, sign, offset_deg, range_min, range_max):
         self.sign = np.asarray(sign, dtype=float)
         self.offset_deg = np.asarray(offset_deg, dtype=float)
         self.range_min = np.asarray(range_min, dtype=float)
         self.range_max = np.asarray(range_max, dtype=float)
+        #: homing offsets the table is valid for (raw counts, {joint: value}); None = as recorded
+        self.homing_offsets = None
 
     @classmethod
-    def from_mount(cls, mount: dict, joints=ARM_JOINTS) -> "ArmUnits":
+    def from_mount(
+        cls, mount: dict, joints=ARM_JOINTS, homing_offsets: dict | None = None, limits: dict | None = None
+    ) -> "ArmUnits":
+        """The table of mount.json `joint_map`, in the frame the servos are in *now*.
+
+        Without `homing_offsets` the table stays in its recorded frame: only right for the
+        mount.json's own recorded poses. For anything read from or sent to the servos pass their
+        current homing offsets ({joint: raw counts}, the calibration file's `homing_offset`):
+        Present_Position = Actual_Position - Homing_Offset, so an offset that grew by `shift`
+        moves every reading down by `shift` and the table's offset_deg up by sign * shift.
+        `limits` ({joint: (min, max)} raw counts) replaces the clip range — give the
+        calibration's ranges, since the bus maps normalised values with exactly those.
+        """
         table = mount["joint_map"]["joints"]
-        return cls(
-            [table[j]["sign"] for j in joints],
-            [table[j]["offset_deg"] for j in joints],
-            [table[j]["limits_counts"][0] for j in joints],
-            [table[j]["limits_counts"][1] for j in joints],
-        )
+        sign = [table[j]["sign"] for j in joints]
+        offset = [table[j]["offset_deg"] for j in joints]
+        low = [float(table[j]["limits_counts"][0]) for j in joints]
+        high = [float(table[j]["limits_counts"][1]) for j in joints]
+        if homing_offsets is not None:
+            recorded = mount["joint_map"].get("homing_frame", {}).get("homing_offsets")
+            if recorded is None:
+                raise ValueError(
+                    "mount.json joint_map has no 'homing_frame.homing_offsets' (the homing offsets "
+                    "its raw counts were recorded with): the table cannot be moved into the servos' frame"
+                )
+            missing = [j for j in joints if j not in homing_offsets or j not in recorded]
+            if missing:
+                raise ValueError(f"homing offsets missing for {missing}")
+            for i, joint in enumerate(joints):
+                shift = float(homing_offsets[joint]) - float(recorded[joint])
+                offset[i] += sign[i] * shift * 360.0 / COUNTS_PER_TURN
+                low[i] = (low[i] - shift) % COUNTS_PER_TURN
+                high[i] = low[i] + float(table[joint]["limits_counts"][1]) - float(table[joint]["limits_counts"][0])
+        if limits is not None:
+            low = [float(limits[j][0]) for j in joints]
+            high = [float(limits[j][1]) for j in joints]
+        units = cls(sign, offset, low, high)
+        if homing_offsets is not None:
+            units.homing_offsets = {j: float(homing_offsets[j]) for j in joints}
+        return units
+
+    def _clip_counts(self, counts) -> np.ndarray:
+        """Counts clamped into [range_min, range_max]. A range that runs past 4095 (moved across
+        0/4095, or the full turn) is an arc on the circle of one turn: counts are taken modulo
+        the turn and a value in the gap goes to the nearer end. Other ranges clip plainly."""
+        counts = np.broadcast_to(np.asarray(counts, dtype=float), self.sign.shape)
+        span = self.range_max - self.range_min
+        pos = (counts - self.range_min) % COUNTS_PER_TURN
+        nearer_max = pos - span < COUNTS_PER_TURN - pos
+        on_circle = np.where(pos <= span, self.range_min + pos, np.where(nearer_max, self.range_max, self.range_min))
+        return np.where(self.range_max > COUNTS_PER_TURN, on_circle, np.clip(counts, self.range_min, self.range_max))
+
+    def _in_turn(self, counts) -> np.ndarray:
+        """A range that runs past 4095 reports its counts back on 0..4095."""
+        return np.where(self.range_max > COUNTS_PER_TURN, counts % COUNTS_PER_TURN, counts)
 
     def model_to_counts(self, rad) -> np.ndarray:
-        model_deg = np.degrees(np.asarray(rad, dtype=float))
+        model_deg = np.degrees(np.broadcast_to(np.asarray(rad, dtype=float), self.sign.shape))
         counts = deg_to_counts((model_deg - self.offset_deg) / self.sign)
-        return np.clip(counts, self.range_min, self.range_max)
+        return self._in_turn(self._clip_counts(counts))
 
     def counts_to_model(self, counts) -> np.ndarray:
         return np.radians(self.sign * counts_to_deg(counts) + self.offset_deg)
 
     def counts_to_normalized(self, counts) -> np.ndarray:
-        counts = np.clip(np.asarray(counts, dtype=float), self.range_min, self.range_max)
+        counts = self._clip_counts(np.asarray(counts, dtype=float))
         return (counts - self.range_min) / (self.range_max - self.range_min) * 200.0 - 100.0
 
     def normalized_to_counts(self, norm) -> np.ndarray:
         norm = np.clip(np.asarray(norm, dtype=float), -100.0, 100.0)
-        return (norm + 100.0) / 200.0 * (self.range_max - self.range_min) + self.range_min
+        return self._in_turn((norm + 100.0) / 200.0 * (self.range_max - self.range_min) + self.range_min)
 
     def model_to_normalized(self, rad) -> np.ndarray:
         return self.counts_to_normalized(self.model_to_counts(rad))

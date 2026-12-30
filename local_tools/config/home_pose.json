@@ -1,11 +1,31 @@
 {
-  "comment": "Good home pose for SO-102 + AmazingHand support test, recorded 2026-12-12. Raw counts in the servos' homed frame (depends on the calibration homing offsets; re-record after recalibration). See home_pose.md next to this file.",
-  "recorded": "2026-12-12",
-  "source_csv": "local_tools/logs/arm_support_test_20261212_034233.csv",
-  "shoulder_pan": 2086,
-  "shoulder_lift": 2783,
-  "elbow_flex": 1321,
-  "wrist_flex": 785,
-  "wrist_roll": 2204,
-  "note": "arm_support_test.py applies shoulder_lift/elbow_flex/wrist_flex only; shoulder_pan and wrist_roll are never moved by the test."
+  "comment": "Home pose for the robot console (raw counts in the servos' homed frame). Saved from the browser console; re-save after recalibration.",
+  "source": "local_tools/robot_console (ホームに保存)",
+  "recorded": "2026-12-30T21:39:02",
+  "shoulder_pan": 1991,
+  "shoulder_lift": 2589,
+  "elbow_flex": 1545,
+  "wrist_flex": 1793,
+  "wrist_roll": 82,
+  "homing_offsets": {
+    "shoulder_pan": 1277,
+    "shoulder_lift": 1456,
+    "elbow_flex": -711,
+    "wrist_flex": 961,
+    "wrist_roll": 971
+  },
+  "measured": {
+    "part": "wrist",
+    "height_cm": 26.0,
+    "recorded": "2026-12-30T22:16:18",
+    "raw_counts": {
+      "shoulder_pan": 1992,
+      "shoulder_lift": 2578,
+      "elbow_flex": 1529,
+      "wrist_flex": 1798,
+      "wrist_roll": 81
+    },
+    "fk_cm": 21.7919868757315,
+    "note": "定規で測った机からの高さ [cm]。floor_limits.py --apply が FK との照合に使う"
+  }
 }

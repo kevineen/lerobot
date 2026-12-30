@@ -79,7 +79,10 @@ class SOAmazingHandFollowerConfig:
     # `max_relative_target` limits the magnitude of the relative positional target vector for safety purposes.
     # Set this to a positive scalar to have the same value for all motors, or a dictionary that maps motor
     # names to the max_relative_target value for that motor.
-    max_relative_target: float | dict[str, float] | None = None
+    # Default 2.0 (of the -100..100 range per control tick): without it, teleoperate / record / inference
+    # drive the follower to the leader's or the policy's first target at full servo speed. 2.0 per tick at
+    # 30 Hz glides across the whole range in ~3 s. In degrees mode the value is degrees per tick.
+    max_relative_target: float | dict[str, float] | None = 2.0
 
     # cameras
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
