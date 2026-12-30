@@ -130,7 +130,7 @@ README のほかに、公式ドキュメント、`stable` ブランチのプラ�
 | Vuer · dex-retargeting（R-CODE-VUER · R-CODE-DEX-RETARGETING） | どちらも MIT。dex-retargeting に AmazingHand の設定は無い | Quest 3 のブラウザ (WebXR) 経由なら Meta SDK の同梱を避けられる見込み（要法務確認） |
 | ホビーサーボ | 過負荷保護や停電でトルクが切れ、腕が落ちる | 製品には別の安全策が要る |
 
-報告書の「RCSV の論文」は存在しない（業者ブログの試算）。ラボ全体の監査は so101-lab の T-P2-16。
+報告書の「RCSV の論文」は存在しない（業者ブログの試算）。ラボ全体の監査は contact-juggling の T-21（旧 so101-lab T-P2-16）。
 
 ## 8. 出典
 
@@ -218,7 +218,7 @@ README のほかに、公式ドキュメント、`stable` ブランチのプラ�
 | システム予約のジェスチャ | palm pinch は両手ともシステム用。**左手の palm pinch はメニューボタン扱いで WebXR セッションが終わる**。通常のピンチは手の Gamepad のボタンとして届く | Meta の WebXR Hands の文書 |
 | 出ないもの | 肘・肩・体幹の関節（25 関節は手首と指のみ） | W3C 仕様の関節一覧 |
 | パススルー | ブラウザは `immersive-ar` に対応。パススルーの画素は取得できない。対応機は Quest 2 と Quest Pro と記載（Quest 3 の明記は無し） | Meta の Mixed Reality Support in Quest Browser |
-| 未確認 | `immersive-ar` のセッションで手の追跡が使えるか（文書に記載が無い）。自己署名証明書のページでセッションを開けるか | 実機で確認する（T-P2-19） |
+| 未確認 | `immersive-ar` のセッションで手の追跡が使えるか（文書に記載が無い）。自己署名証明書のページでセッションを開けるか | 実機で確認する（contact-juggling の T-24。旧 so101-lab T-P2-19） |
 | 精度 | Meta Quest 2 の計測: 指先の位置誤差 平均 1.1 cm、指関節角の誤差 9.6°、遅延 45.0 ms | Abdlkarim ら 2024 |
 | Open-TeleVision での Quest 3 | README は「For Meta Quest3, installation of the certificate is not trivial. We need to use a network streaming solution.」とし、ngrok で HTTPS を公開している | Open-TeleVision の README |
 
