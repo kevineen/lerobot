@@ -633,5 +633,119 @@ class ConsoleSinkTorque(unittest.TestCase):
         self.assertEqual(set(done[0]), set(ARM_JOINTS) - {"wrist_roll"})  # the roll is written in raw counts
 
 
+class ConsoleSinkReleasedHand(unittest.TestCase):
+    """--release-hand: the hand bus belongs to a recording tool (T-01); only the arm keeps ticking."""
+
+    def make_sink(self):
+        sink = server.ConsoleSink("/dev/null-arm", "/dev/null-hand", 2.0)
+        sink.robot = StubRobot()
+        return sink, sink.robot
+
+    def test_release_hand_stubs_and_closes_the_controller(self):
+        sink, robot = self.make_sink()
+        real_hand = RecordingHand()
+        robot.hand = real_hand
+        sink.release_hand()
+        self.assertTrue(sink.hand_released)
+        self.assertTrue(real_hand.closed)
+        self.assertIsInstance(sink.robot.hand, server._ReleasedHand)
+        self.assertFalse(sink.robot._hand_torque_enabled)
+        self.assertRaises(RuntimeError, sink.release_hand)  # a second release has nothing left to close
+
+    def test_released_hand_refuses_every_access(self):
+        stub = server._ReleasedHand()
+        with self.assertRaises(RuntimeError):
+            stub.sync_write_torque_enable(list(range(1, 9)), [False] * 8)
+        with self.assertRaises(RuntimeError):
+            stub.sync_read_present_position(list(range(1, 9)))
+        with self.assertRaises(RuntimeError):
+            stub.close()
+
+    def test_torque_on_with_a_released_hand_enables_only_the_arm(self):
+        sink, robot = self.make_sink()
+        real_hand = robot.hand
+        sink.release_hand()
+        sink.torque_on()
+        self.assertEqual(robot.bus.torque_register, dict.fromkeys(ARM_RAW, 1))
+        self.assertEqual(real_hand.calls, [])  # the stub stands in front; nothing reached the real controller
+        self.assertFalse(robot._hand_torque_enabled)
+
+    def test_torque_off_with_a_released_hand_leaves_the_hand_bus_alone(self):
+        sink, robot = self.make_sink()
+        real_hand = robot.hand
+        sink.torque_on()
+        sink.release_hand()
+        after_release = len(real_hand.calls)
+        sink.torque_off()
+        self.assertEqual(robot.bus.torque_register, {})
+        self.assertEqual(real_hand.calls[after_release:], [])  # no write reached the released bus
+
+    def test_send_fingers_with_a_released_hand_sends_nothing(self):
+        sink, robot = self.make_sink()
+        real_hand = robot.hand
+        sink.release_hand()
+        curls = {name: 0.5 for name in server.FINGERS}
+        self.assertEqual(sink.send_fingers(curls), curls)
+        self.assertEqual(real_hand.calls, [])
+
+    def test_current_current_with_a_released_hand_has_an_empty_hand_part(self):
+        sink, robot = self.make_sink()
+        robot.bus.current_register = dict.fromkeys(ARM_RAW, 100)
+        sink.release_hand()
+        arm_a, hand_a = sink.current_current()
+        self.assertEqual(hand_a, {})
+        self.assertTrue(arm_a)
+
+    def test_disconnect_with_a_released_hand_closes_only_the_arm_port(self):
+        sink, robot = self.make_sink()
+        real_hand = robot.hand
+        sink.release_hand()
+        robot.bus.port_handler = PortHandlerStub()
+        sink.disconnect()
+        self.assertEqual(robot.bus.port_handler.ports_closed, 1)
+        self.assertIsNone(sink.robot)
+        self.assertEqual(real_hand.calls, [])  # the fork's disconnect never ran (it would reach the hand)
+
+    def test_disconnect_without_a_release_behaves_as_before(self):
+        sink, robot = self.make_sink()
+        sink.robot.bus.port_handler = PortHandlerStub()
+        sink.disconnect()
+        self.assertIsNone(sink.robot)
+
+    def test_console_state_refuses_finger_commands_while_released(self):
+        sink, _ = self.make_sink()
+        sink.release_hand()
+        console = server.ConsoleState(sink, server.Limits(ARM_JOINTS), "none")
+        console.connected = True
+        with self.assertRaises(ValueError):
+            console.set_action(fingers={"index": 0.5})
+        console.set_action(arm={"shoulder_pan": 5.0})  # the arm keeps working
+        self.assertEqual(console.wanted["shoulder_pan"], 5.0)
+
+
+class PortHandlerStub:
+    """The Feetech port handler surface the sink's disconnect path touches."""
+
+    def __init__(self):
+        self.is_using = False
+        self.is_open = False
+        self.ports_closed = 0
+
+    def closePort(self):
+        self.ports_closed += 1
+        return True
+
+
+class RecordingHand(StubHand):
+    """StubHand + a recorded close(), like a real controller's."""
+
+    def __init__(self):
+        super().__init__()
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
 if __name__ == "__main__":
     unittest.main()

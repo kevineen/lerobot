@@ -186,6 +186,25 @@ class _QuietHand:
         return getattr(self._hand, name)
 
 
+class _ReleasedHand:
+    """Stands in for the hand controller once `--release-hand` has given the bus away.
+
+    Every access raises, so no code path can reach the port the other tool now owns. The
+    stub goes in BEFORE the real controller is closed, so a control tick in between fails
+    fast (the tick holds the goals, never cutting the torque) instead of interleaving
+    packets on a port that is being closed.
+    """
+
+    def sync_write_torque_enable(self, ids, flags):
+        raise RuntimeError("ハンドのバスは解放中です (--release-hand): 記録ツールが所有しています")
+
+    def __getattr__(self, name):
+        def _refuse(*args, **kwargs):
+            raise RuntimeError(f"ハンドのバスは解放中です (--release-hand): {name} は呼べません")
+
+        return _refuse
+
+
 class ConsoleSink(hand_teleop_robot_io.ForkSink):
     """The teleop ForkSink + torque control, a bus lock and raw position reads.
 
@@ -240,6 +259,26 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
         #: held at the raw anti-jump goal and only moved again through the paced raw approach
         self.hold_joints = set()
         self._p_gain_backup = {}  # P gain as it was before servo_p_gain was written (restored at torque OFF)
+        self.hand_released = False  # --release-hand: the hand bus belongs to another tool now
+
+    def release_hand(self) -> None:
+        """Close the hand controller's port and stub it out (--release-hand).
+
+        For a hand-only recording session (T-01): the arm keeps ticking under the console's
+        guards, while `hand_load_log.py` owns the hand's serial port. Torque paths skip the
+        hand from here on; the fingers' torque is the recording tool's business."""
+        if self.robot is None:
+            raise RuntimeError("ロボット未接続です")
+        if self.hand_released:
+            raise RuntimeError("ハンドのバスはすでに解放済みです (--release-hand)")
+        hand, self.robot.hand = self.robot.hand, _ReleasedHand()  # stub first: ticks fail fast, not on a closing port
+        try:
+            hand.close()
+        except Exception:  # noqa: BLE001
+            logger.warning("closing the hand controller failed", exc_info=True)
+        self.hand_released = True
+        self.robot._hand_torque_enabled = False
+        logger.info("hand bus released (--release-hand): the console no longer reads or drives the hand")
 
     def connect(self) -> None:
         """Connect like the teleop sink, but with the torque staying off.
@@ -287,8 +326,9 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
                     logger.warning("could not restore the P gain; it stays until the servos lose power", exc_info=True)
                 self._p_gain_backup = {}
             self.robot.bus.disable_torque(num_retry=2)
-            ids = list(self.HAND_IDS)
-            self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
+            if not self.hand_released:
+                ids = list(self.HAND_IDS)
+                self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
             self.robot._hand_torque_enabled = False
             self.hold_joints = set()
 
@@ -306,13 +346,15 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
         """Read torque flags back; raise when any servo is still energized."""
         with self.bus_lock:
             arm_flags = self.robot.bus.sync_read("Torque_Enable", normalize=False)
-            ids = list(self.HAND_IDS)
-            hand_flags = self.robot.hand.sync_read_torque_enable(ids)
+            hand_leftover = []
+            if not self.hand_released:
+                ids = list(self.HAND_IDS)
+                hand_flags = self.robot.hand.sync_read_torque_enable(ids)
+                if isinstance(hand_flags, dict):
+                    hand_leftover = [i for i, v in hand_flags.items() if int(v) != 0]
+                else:
+                    hand_leftover = [i for i, v in zip(ids, hand_flags) if int(v) != 0]
         arm_leftover = {name: int(v) for name, v in arm_flags.items() if int(v) != 0}
-        if isinstance(hand_flags, dict):
-            hand_leftover = [i for i, v in hand_flags.items() if int(v) != 0]
-        else:
-            hand_leftover = [i for i, v in zip(ids, hand_flags) if int(v) != 0]
         if arm_leftover or hand_leftover:
             raise RuntimeError(f"トルクが残っているサーボがあります arm={arm_leftover} hand={hand_leftover}")
 
@@ -399,12 +441,13 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
             self.hold_joints = set(far)
             if self.hold_joints:
                 logger.warning("holding joints outside the calibrated range: %s", sorted(self.hold_joints))
-            ids = list(self.HAND_IDS)
-            hand_present = self.robot.hand.sync_read_present_position(ids)
-            self.robot.hand.sync_write_goal_speed(ids, [self.robot.MaxSpeed] * 8)
-            self.robot.hand.sync_write_goal_position(ids, hand_present)
-            self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(True))
-            self.robot._hand_torque_enabled = True
+            if not self.hand_released:
+                ids = list(self.HAND_IDS)
+                hand_present = self.robot.hand.sync_read_present_position(ids)
+                self.robot.hand.sync_write_goal_speed(ids, [self.robot.MaxSpeed] * 8)
+                self.robot.hand.sync_write_goal_position(ids, hand_present)
+                self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(True))
+                self.robot._hand_torque_enabled = True
             if self.servo_speed_cap is not None:
                 try:
                     self._write_goal_velocity(self.servo_speed_cap)
@@ -412,8 +455,10 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
                     # the torque is already on: nothing stays energised without the speed limit
                     logger.error("speed cap did not take; disabling the torque again", exc_info=True)
                     self.robot.bus.disable_torque(num_retry=2)
-                    self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
-                    self.robot._hand_torque_enabled = False
+                    if not self.hand_released:
+                        ids = list(self.HAND_IDS)
+                        self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
+                        self.robot._hand_torque_enabled = False
                     raise
 
         try:
@@ -562,8 +607,28 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
         return raw
 
     def send_fingers(self, curls):
+        if self.hand_released:
+            return {name: float(curls[name]) for name in FINGERS}  # nothing sent: the bus belongs to the recording tool
         with self.bus_lock:
             return super().send_fingers(curls)
+
+    def disconnect(self) -> None:
+        """Release the arm's port. With `--release-hand` the hand port is not ours to touch:
+        the fork's robot.disconnect() would reach into the controller we gave away, so only
+        the arm port is closed (torque_off() has already run and disabled the arm)."""
+        robot, self.robot = self.robot, None
+        if robot is None:
+            return
+        try:
+            if self.hand_released:
+                hand_teleop_robot_io.release_bus_port(robot.bus)
+                robot.bus.port_handler.closePort()
+                return
+            robot.disconnect()
+        except Exception:  # noqa: BLE001
+            logger.warning("disconnect failed, forcing the bus port closed", exc_info=True)
+            hand_teleop_robot_io.release_bus_port(robot.bus)
+            robot.bus.port_handler.closePort()
 
     def _calibration(self):
         if self.robot is None:
@@ -657,8 +722,12 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
         arm's come through the lerobot bus with normalize=False — same LSBs."""
         with self.bus_lock:
             raw_arm = self.robot.bus.sync_read("Present_Current", normalize=False)
-            ids = list(self.HAND_IDS)
-            raw_hand = self.robot.hand.sync_read_present_current(ids)
+            if self.hand_released:
+                raw_hand = {}
+                ids = []
+            else:
+                ids = list(self.HAND_IDS)
+                raw_hand = self.robot.hand.sync_read_present_current(ids)
 
         def to_a(raw_map):
             return {name: round(abs(int(v)) * self.CURRENT_UNIT_A, 1) for name, v in raw_map.items()}
@@ -981,6 +1050,10 @@ class ConsoleState:
                 unknown = [key for key in fingers if key not in FINGERS]
                 if unknown:
                     raise ValueError(f"未知の指: {unknown}")
+                if getattr(self.sink, "hand_released", False):
+                    raise ValueError(
+                        "ハンドのバスは解放中です (--release-hand)。指の指令は記録ツール (hand_load_log) から出してください"
+                    )
                 for name, value in fingers.items():
                     self.fingers[name] = min(1.0, max(0.0, float(value)))
 
@@ -2316,6 +2389,13 @@ def parse_args(argv=None):
     parser.add_argument("--robot", choices=("none", REAL_ROBOT), default="none", help="none = dry run")
     parser.add_argument("--arm-port", help="arm serial by-id path (real robot)")
     parser.add_argument("--hand-port", help="hand serial by-id path (real robot)")
+    parser.add_argument(
+        "--release-hand",
+        action="store_true",
+        help="real robot only: close the hand's serial port after connecting and stop driving the "
+        "fingers, so a recording tool (hand_load_log) can own the hand bus. The arm keeps ticking "
+        "under the console's guards; finger commands are refused",
+    )
     parser.add_argument("--robot-id", default=hand_teleop_robot_io.ROBOT_ID, help="calibration file id")
     parser.add_argument("--wrist-layout", choices=("stock", "wrist_sts3250"), default="stock")
     parser.add_argument(
@@ -2440,6 +2520,13 @@ def main(argv=None):
             else:
                 console.fk_error = "FK キャッシュに床クリアランスがありません (床避けは無効): local_tools/robot_console/build_pose_fk_cache.py を再実行してください"
             logger.info("goal speed %.2f/tick = %s deg/s", console.speed, {k: round(v, 1) for k, v in (console.speed_deg_s() or {}).items()})
+
+    if args.release_hand:
+        if args.robot != REAL_ROBOT:
+            raise SystemExit("--release-hand は --robot so102_amazing_hand (実機) のときだけ使えます")
+        if not console.connected:
+            raise SystemExit("--release-hand: 接続に失敗したのでハンドのバスを解放できません (上の接続エラーを参照)")
+        sink.release_hand()
 
     camera = None
     if not args.no_camera:
