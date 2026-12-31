@@ -11,6 +11,8 @@ else (calibration file, speed limit, torque handling) is reused as is.
 """
 
 import logging
+import os
+import sys
 
 from mapping import ARM_JOINTS, FINGERS
 
@@ -104,6 +106,9 @@ class ForkSink:
         self.robot_id = robot_id
         self.wrist_layout = wrist_layout
         self.robot = None
+        #: pose-dependent floor avoidance (`local_tools/floor_guard.py`), loaded at connect()
+        self.floor_guard = None
+        self._last_safe_arm = None
 
     def make_robot(self):
         """The fork's robot object, built but not connected (the console patches its torque
@@ -126,6 +131,50 @@ class ForkSink:
         self.robot = self.make_robot()
         # Torque stays off while the motors are configured, then the arm holds its pose and the hand opens.
         self.robot.connect()
+        self._load_floor_guard()
+
+    def _load_floor_guard(self):
+        """The pose-dependent floor guard from the console's FK cache (the servos are on their full
+        ranges since 2026-12-31: this is what keeps the hand out of the floor). Unprotected without it."""
+        import os
+
+        local_tools = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if local_tools not in sys.path:
+            sys.path.insert(0, local_tools)
+        from floor_guard import load_floor_guard
+
+        calibration = getattr(getattr(self.robot, "bus", None), "calibration", None)
+        if not calibration:
+            self.floor_guard = None
+            return
+        self.floor_guard = load_floor_guard(calibration)
+        if self.floor_guard is None:
+            logger.error("floor guard unavailable (FK cache / mount.json missing): the arm is NOT protected from the floor")
+        else:
+            logger.info("floor guard active: every arm goal is checked against a %.0f cm clearance", self.floor_guard.margin_m * 100)
+
+    def _guard_arm(self, targets: dict[str, float]) -> dict[str, float]:
+        """Hold the last goal that was clear of the floor when the new one is not. An arm that
+        already rests under the margin may still rise: a goal that stays or rises from the higher
+        of the present pose and the last goal sent goes through."""
+        guard = self.floor_guard
+        if guard is None or not guard.active:
+            return targets
+        present = dict(self.robot.bus.sync_read("Present_Position", normalize=False))
+        calibration = self.robot.bus.calibration
+        ok, clearance = guard.check_goal(calibration, targets, present)
+        if not ok:
+            last = self._last_safe_arm or {}
+            last_cm = guard.check_goal(calibration, last, present)[1] if last else float("nan")
+            reference = guard.rise_reference(present, last_cm)
+            ok = clearance >= reference - guard.LEVEL_TOL_CM  # False against NaN
+        if ok:
+            self._last_safe_arm = dict(targets)
+            return targets
+        if self._last_safe_arm is None:
+            self._last_safe_arm = dict(self.robot.bus.sync_read("Present_Position"))  # first goal: stay
+        logger.warning("floor guard: goal held back (lowest point %.1f cm < %.0f cm)", clearance, guard.margin_m * 100)
+        return dict(self._last_safe_arm)
 
     def _with_bus_recovery(self, write):
         try:
@@ -140,6 +189,7 @@ class ForkSink:
         return {joint: float(obs[f"{joint}.pos"]) for joint in ARM_JOINTS}
 
     def send_arm(self, targets: dict[str, float]) -> dict[str, float]:
+        targets = self._guard_arm(targets)
         action = {f"{joint}.pos": float(targets[joint]) for joint in ARM_JOINTS}
         sent = self._with_bus_recovery(lambda: self.robot.send_action(action))
         return {key.removesuffix(".pos"): float(value) for key, value in sent.items() if key != "gripper.pos"}

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROBOT_CONSOLE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,6 +24,7 @@ import robot_io as hand_teleop_robot_io  # noqa: E402
 from limits import Limits  # noqa: E402
 from mapping import ARM_JOINTS, FINGERS  # noqa: E402
 import server  # noqa: E402
+from floor_guard import FloorGuard  # noqa: E402
 
 
 class ConsoleAppBase(AioHTTPTestCase):
@@ -230,21 +232,36 @@ class ConsoleApiTestCase(ConsoleAppBase):
         self.assertEqual(resp.status, 409)
         self.assertIn("トルク ON に失敗", (await resp.json())["error"])
 
-    async def test_send_failure_keeps_both_causes(self):
-        """A bus that stays failed: after the grace ticks the torque is cut and both the
-        send failure and a failed emergency off stay visible."""
+    async def test_send_failures_never_cut_the_torque(self):
+        """2026-12-30 23:58 UTC: a console bug failed every send for 2 s, the torque was cut at the
+        grace ticks and the raised arm fell onto the floor. The servos hold their last goal, so a
+        dead send path keeps the torque and asks for a hand under the arm instead."""
         self.console.sink = FakeSink([0.0], fail_send=True, fail_torque_off=True)
+        self.console.SEND_OUTAGE_TICKS = 2
         self.console.SEND_FAIL_GRACE_TICKS = 3
         await self.client.post("/api/torque", json={"on": True})
-        with mock.patch.object(self.console, "_post_failure_voltage", return_value=None):
-            for _ in range(3):
-                self.console.tick()
+        for _ in range(3):
+            self.console.tick()
         snap = await (await self.client.get("/api/state")).json()
-        self.assertFalse(snap["torque"])
+        self.assertTrue(snap["torque"])  # never cut by a failed send
+        self.assertIsNone(self.console.wanted)  # frozen after 2: nothing moves by itself
+        self.assertIn("手で支えてから", snap["error"])  # the arm is still up: said from the first freeze
+        self.assertEqual(self.console._send_fail_streak, 2)  # a read does not end a send streak
+        self.console.wanted = {joint: 0.0 for joint in ARM_JOINTS}  # the user tries again
+        self.console.tick()
+        snap = await (await self.client.get("/api/state")).json()
+        self.assertTrue(snap["torque"])  # past the grace count: still never
         self.assertIn("3 回連続で失敗", snap["error"])
-        self.assertIn("トルクを切りました", snap["error"])
-        self.assertIn("緊急トルクOFFも失敗", snap["error"])
-        self.assertEqual(snap["send_fail_streak"], 3)
+        self.assertIn("トルクは切っていません", snap["error"])
+        self.assertIn("手で支えてから", snap["error"])
+        self.assertNotIn("緊急トルクOFF", snap["error"])  # torque_off was never attempted
+        for _ in range(10):
+            self.console.tick()
+        self.assertTrue(self.console.torque)
+        self.console.sink.fail_send = False  # a send goes through: only now the streak ends
+        self.console.wanted = {joint: 0.0 for joint in ARM_JOINTS}
+        self.console.tick()
+        self.assertEqual(self.console._send_fail_streak, 0)
 
     async def test_one_corrupted_packet_does_not_drop_the_arm(self):
         """F-20261230-01: a single failed send used to cut the torque at once, which dropped a
@@ -328,7 +345,8 @@ class ConsoleApiTestCase(ConsoleAppBase):
         snap = await (await self.client.get("/api/state")).json()
         self.assertEqual(snap["speed"], 0.5)
         self.assertEqual(snap["speed_range"], [0.1, 8.0])
-        self.assertIsNone(snap["speed_deg_s"])  # no calibration in a dry run
+        # the readout is count-based (REF_COUNTS_PER_UNIT), so it is there without a calibration too
+        self.assertAlmostEqual(snap["speed_deg_s"]["shoulder_lift"], 0.5 * 12.5 * 360 / 4096 * 30, places=6)
         resp = await self.client.post("/api/speed", json={"speed": 1.0})
         self.assertEqual(resp.status, 200)
         self.assertEqual((await resp.json())["speed"], 1.0)
@@ -340,6 +358,11 @@ class ConsoleApiTestCase(ConsoleAppBase):
         self.assertEqual(self.console.speed, 1.0)
 
     async def test_state_without_kinematics_says_so(self):
+        home = Path(tempfile.mkdtemp()) / "home_pose.json"  # whatever the repo's own home file holds
+        patcher = mock.patch.object(server, "HOME_POSE_PATH", home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.console._ruler_cache = None
         snap = await (await self.client.get("/api/state")).json()
         self.assertIsNone(snap["fk"])
         self.assertIsNone(snap["fk_error"])
@@ -434,6 +457,105 @@ class FakeSink:
             {joint: self.arm_torque_flags.get(joint, 0) for joint in ARM_JOINTS},
             {i: self.hand_torque_flags.get(i, 0) for i in range(1, 9)},
         )
+
+
+class BoxedSink(FakeSink):
+    """A sink whose calibrated ranges are the 2026-12-30 23:21 floor box: 200 units span only
+    419 counts on the elbow and 794 on the lift (2500 before any box)."""
+
+    RANGES = {
+        "shoulder_pan": (36, 4058),
+        "shoulder_lift": (2503, 3297),
+        "elbow_flex": (1481, 1900),
+        "wrist_flex": (894, 1937),
+        "wrist_roll": (0, 4095),
+    }
+
+    def __init__(self, positions):
+        super().__init__(positions)
+        self.robot = SimpleNamespace(config=SimpleNamespace(max_relative_target=4.0))
+
+    def degrees_per_unit(self):
+        return {joint: (hi - lo) / 200.0 * 360.0 / 4096.0 for joint, (lo, hi) in self.RANGES.items()}
+
+
+class RawRollSink(FakeSink):
+    """Present positions in raw counts with a 0..4095 roll calibration, like the real sink
+    (`current_present`, `calibration_ranges`, `raw_to_normalized`). With `follow` the roll acts
+    like the servo measured on 2026-12-31: it takes the straight difference goal - present, so a
+    goal folded across the wrap sends it the long way round at full speed."""
+
+    def __init__(self, raw_roll, follow=False):
+        super().__init__([0.0])
+        self.raw = {joint: 2000 for joint in ARM_JOINTS}
+        self.raw["wrist_roll"] = raw_roll
+        self.follow = follow
+
+    def _norm(self, raw):
+        return raw / 4095.0 * 200.0 - 100.0
+
+    def current_joints(self):
+        return {joint: self._norm(value) for joint, value in self.raw.items()}
+
+    def current_present(self):
+        return self.current_joints(), dict(self.raw)
+
+    def calibration_ranges(self):
+        return {joint: [0, 4095] for joint in ARM_JOINTS}
+
+    def raw_to_normalized(self, raw_counts):
+        return {joint: self._norm(value) for joint, value in raw_counts.items()}
+
+    def send_arm(self, targets):
+        goal = targets.get("wrist_roll")
+        if self.follow and goal is not None:
+            raw_goal = int(round((goal + 100.0) / 200.0 * 4095)) % 4096
+            here = self.raw["wrist_roll"]
+            if abs(raw_goal - here) <= 2048:
+                self.raw["wrist_roll"] += max(-6, min(6, raw_goal - here))  # follows a same-side goal
+            else:
+                self.raw["wrist_roll"] = (here + 300) % 4096  # across the wrap: a lap, fast
+        return dict(targets)
+
+
+class GuardSink(RawRollSink):
+    """A real-looking sink for the floor guard: `robot.bus.calibration` with the servos' full
+    ranges and a present pose in raw counts."""
+
+    RANGES = {"shoulder_pan": (36, 4058), "shoulder_lift": (797, 3297), "elbow_flex": (754, 3339), "wrist_flex": (894, 3200), "wrist_roll": (0, 4095)}
+
+    def __init__(self, raw):
+        super().__init__(raw.get("wrist_roll", 82), follow=False)
+        self.raw = {joint: int(raw.get(joint, 2000)) for joint in ARM_JOINTS}
+        self.robot = SimpleNamespace(
+            bus=SimpleNamespace(calibration={j: SimpleNamespace(range_min=lo, range_max=hi) for j, (lo, hi) in self.RANGES.items()})
+        )
+
+    def current_joints(self):
+        return {joint: (self.raw[joint] - lo) / (hi - lo) * 200.0 - 100.0 for joint, (lo, hi) in self.RANGES.items()}
+
+    def raw_to_normalized(self, raw_counts):
+        return {joint: (value - self.RANGES[joint][0]) / (self.RANGES[joint][1] - self.RANGES[joint][0]) * 200.0 - 100.0 for joint, value in raw_counts.items()}
+
+
+class StubFk:
+    """Clearance from the elbow alone: 8 cm at or above 1500 counts, 3 cm below."""
+
+    def has_clearance(self):
+        return True
+
+    def clearance(self, raw_counts):
+        return 0.08 if raw_counts[2] >= 1500 else 0.03
+
+
+class RampFk:
+    """Clearance rises with the elbow: 0 cm at 1300 counts, 0.5 cm per 10 counts (5 cm at 1400)."""
+
+    def has_clearance(self):
+        return True
+
+    def clearance(self, raw_counts):
+        return max(0.0, (raw_counts[2] - 1300) * 0.0005)
 
 
 class HomeSink(FakeSink):
@@ -765,6 +887,43 @@ class GoalRampTestCase(ConsoleAppBase):
         self.assertEqual(snap["lead_by_joint"], {"elbow_flex": 8.0, "shoulder_lift": 8.0})
         self.assertEqual(snap["lead_cap"], self.console.LEAD)
 
+    async def test_speed_and_lead_keep_their_counts_inside_a_narrow_box(self):
+        """2026-12-30 23:34 UTC: with the floor box the elbow's 419-count range made 8 units 17 counts
+        and 0.5 units/tick 1 count — the loaded elbow sat still through every glide and the shoulder
+        stalled (console_ticks_20261230_233433). Speed and lead are set in counts; the units follow
+        the joint's range, and the fork's own clip (normalized units) is set to match."""
+        self.console.sink = BoxedSink([10.0])
+        await self._on()
+        elbow_lead = self.console._lead_cap("elbow_flex")
+        self.assertAlmostEqual(elbow_lead * 419 / 200.0, 100.0, places=5)  # 100 counts, whatever the range
+        self.assertAlmostEqual(self.console._lead_cap("shoulder_pan") * (4058 - 36) / 200.0, 50.0, places=5)
+        self.assertAlmostEqual(self.console._speed_units("elbow_flex") * 419 / 200.0, 0.5 * 12.5, places=5)
+        self.assertAlmostEqual(self.console.speed_deg_s()["elbow_flex"], 0.5 * 12.5 * 360 / 4096 * 30, places=5)
+        await self.client.post("/api/action", json={"arm": {"elbow_flex": 90.0}})
+        for _ in range(30):
+            self.console.tick()
+        # a stalled arm gets a goal 100 counts ahead (47.7 units), not 17 counts
+        self.assertAlmostEqual(self.console.targets["elbow_flex"], 10.0 + 100.0 * 200.0 / 419, places=4)
+        self.console.set_speed(0.5)
+        clip = self.console.sink.robot.config.max_relative_target
+        # the fork's clip is a float (a dict must match the keys of every action, and the console
+        # sends partial ones): not below any joint's lead, so only the console's clamp decides
+        self.assertIsInstance(clip, float)
+        self.assertAlmostEqual(clip * 419 / 200.0, 100.0, places=5)  # = the elbow's 100 counts
+        self.assertGreater(clip, 40.0)  # the fork's 4 units would have been 8 counts
+
+    async def test_a_glide_stage_is_released_within_counts_not_units(self):
+        """The loaded elbow stops 16 counts short of home (the flex 33 past it); inside a 419-count box
+        that is 7.6 units, so a gate of "2 units" (4 counts) would never release the next stage."""
+        self.console.sink = BoxedSink([10.0])
+        await self._on()
+        self.console._start_glide({"shoulder_lift": 20.0, "wrist_roll": -50.0}, [["wrist_roll"]])
+        self.console._advance_stages({"shoulder_lift": 20.0 - 16 * 200 / 794.0})  # 16 counts short: arrived
+        self.assertEqual(self.console.wanted["wrist_roll"], -50.0)
+        self.console._start_glide({"shoulder_lift": 20.0, "wrist_roll": -50.0}, [["wrist_roll"]])
+        self.console._advance_stages({"shoulder_lift": 20.0 - 60 * 200 / 794.0})  # 60 counts: still on its way
+        self.assertNotIn("wrist_roll", self.console.wanted)
+
     async def test_a_moving_arm_slows_down_when_the_speed_is_lowered(self):
         await self._on()
         self.console.set_speed(2.0)
@@ -813,7 +972,7 @@ class GoalRampTestCase(ConsoleAppBase):
         self.console.tick()
         snap = await (await self.client.get("/api/state")).json()
         self.assertIn("通信が回復しました", snap["error"])
-        self.assertEqual(snap["send_fail_streak"], 0)
+        self.assertEqual(snap["send_fail_streak"], self.console.SEND_OUTAGE_TICKS)  # ends with a send, not a read
         self.assertAlmostEqual(self.console.last_sent["arm"]["shoulder_pan"], 10.5)  # nothing new went out
         await self.client.post("/api/action", json={"arm": {"shoulder_pan": 12.0}})  # the explicit resume
         self.console.tick()
@@ -977,10 +1136,11 @@ class StallAndHeatTestCase(ConsoleAppBase):
         cap = self.console.sink.speed_caps[-1]
         self.assertEqual(set(cap), set(ARM_JOINTS))
         self.assertTrue(all(isinstance(v, int) and v >= 1 for v in cap.values()))
-        nominal = cap["shoulder_lift"]  # dry run: 0.5/tick * 30 Hz * 1.1 deg/unit = 16.5 deg/s -> *0.9 -> 168 steps/s
-        self.assertEqual(nominal, round(0.9 * 16.5 * 4096 / 360 / 15))
+        # 0.5/tick = 6.25 counts/tick = 16.5 deg/s -> *0.9 -> 11 LSB of 15 steps/s (count-based, dry run too)
+        nominal = cap["shoulder_lift"]
+        self.assertEqual(nominal, round(0.9 * 0.5 * 12.5 * 360 / 4096 * 30 * 4096 / 360 / 15))
         self.console.set_speed(1.0)
-        self.assertEqual(self.console.sink.speed_caps[-1]["shoulder_lift"], round(0.9 * 33.0 * 4096 / 360 / 15))
+        self.assertEqual(self.console.sink.speed_caps[-1]["shoulder_lift"], round(0.9 * 12.5 * 360 / 4096 * 30 * 4096 / 360 / 15))
 
 
 class FollowingSink(HomeSink):
@@ -1104,6 +1264,158 @@ class PGainArgumentTestCase(unittest.TestCase):
         for bad in ("elbow=32", "elbow_flex=0", "elbow_flex=300", "elbow_flex=x"):
             with self.assertRaises(SystemExit, msg=bad):
                 server.parse_p_gain(bad)
+
+
+class FloorGuardTestCase(ConsoleAppBase):
+    """2026-12-31: the per-joint box gave way to a pose check — every goal is looked up in the FK
+    before it is sent, a goal that would bring the arm closer than the margin to the floor is held
+    back at the last safe one, and the torque cannot even be switched on without the check."""
+
+    def make_console(self):
+        console = super().make_console()
+        console.sink = GuardSink({"shoulder_pan": 1991, "shoulder_lift": 2589, "elbow_flex": 1545, "wrist_flex": 1793, "wrist_roll": 82})
+        return console
+
+    async def _on(self):
+        resp = await self.client.post("/api/torque", json={"on": True})
+        self.assertEqual(resp.status, 200)
+
+    async def test_torque_on_is_refused_without_the_floor_check(self):
+        """The servos are on their full ranges: nothing else keeps the hand out of the floor."""
+        resp = await self.client.post("/api/torque", json={"on": True})
+        self.assertEqual(resp.status, 409)
+        self.assertIn("床避けの FK が使えません", (await resp.json())["error"])
+        self.console.allow_no_floor_guard = True
+        await self._on()  # an explicit override still works
+        self.console.torque_off()
+
+    def _raw_of(self, normalized):
+        return (normalized + 100.0) / 200.0 * (3339 - 754) + 754
+
+    @staticmethod
+    def _norm_of(raw):
+        return (raw - 754) / (3339 - 754) * 200.0 - 100.0
+
+    async def test_a_goal_into_the_floor_is_held_back_and_reported(self):
+        self.console.floor_guard = FloorGuard(StubFk())
+        await self._on()
+        self.console.tick()
+        snap = await (await self.client.get("/api/state")).json()
+        self.assertTrue(snap["floor_guard"])
+        self.assertEqual(snap["floor_margin_cm"], 5.0)
+        self.assertAlmostEqual(snap["floor_clearance_cm"], 8.0)  # readout of the present pose
+        await self.client.post("/api/action", json={"arm": {"elbow_flex": -100.0}})  # raw 754: through the table
+        for _ in range(20):
+            self.console.tick()
+        # the goal walked down 6 counts a tick and stopped at the last one clear of the floor: never below 1500
+        sent = self.console.last_sent["arm"]["elbow_flex"]
+        self.assertGreaterEqual(round(self._raw_of(sent)), 1500)  # the check works on rounded counts
+        self.assertLess(self._raw_of(sent), 1515)
+        snap = await (await self.client.get("/api/state")).json()
+        self.assertTrue(snap["floor_hold"])
+        self.assertIn("床避け", snap["error"])
+        self.assertIn("3.0 cm", snap["error"])
+
+    async def test_the_hold_ends_when_the_goal_is_clear_of_the_floor_again(self):
+        self.console.floor_guard = FloorGuard(StubFk())
+        await self._on()
+        await self.client.post("/api/action", json={"arm": {"elbow_flex": -100.0}})
+        for _ in range(20):
+            self.console.tick()
+        self.assertTrue(self.console.floor_hold)
+        held = self.console.targets["elbow_flex"]
+        await self.client.post("/api/action", json={"arm": {"elbow_flex": 0.0}})  # raw 2046: higher, fine
+        for _ in range(3):
+            self.console.tick()
+        self.assertFalse(self.console.floor_hold)
+        self.assertIsNone(self.console.error)
+        self.assertGreater(self.console.targets["elbow_flex"], held)  # on its way up again
+
+    async def test_an_arm_that_starts_under_the_margin_can_rise_but_not_sink(self):
+        """Laid on the table before the torque went on (3 cm): holding it is fine — it is where the
+        arm is —, rising is fine, a goal lower than the present is held back with the low-pose text."""
+        self.console.sink = GuardSink({"shoulder_pan": 1991, "shoulder_lift": 2589, "elbow_flex": 1360, "wrist_flex": 1793, "wrist_roll": 82})
+        self.console.floor_guard = FloorGuard(RampFk())
+        await self._on()
+        self.console.tick()
+        self.assertFalse(self.console.floor_hold)
+        self.assertIsNone(self.console.error)
+        await self.client.post("/api/action", json={"arm": {"elbow_flex": self._norm_of(754)}})  # into the table
+        for _ in range(10):
+            self.console.tick()
+        self.assertTrue(self.console.floor_hold)
+        snap = await (await self.client.get("/api/state")).json()
+        self.assertIn("床避け: 今の姿勢がすでに余裕 5 cm より低い", snap["error"])
+        self.assertIn("2.7 cm", snap["error"])
+        self.assertEqual(round(self._raw_of(self.console.last_sent["arm"]["elbow_flex"])), 1360)  # held where it is
+        await self.client.post("/api/action", json={"arm": {"elbow_flex": self._norm_of(1700)}})  # up
+        for _ in range(20):
+            self.console.tick()
+        self.assertFalse(self.console.floor_hold)
+        self.assertIsNone(self.console.error)
+        self.assertGreater(round(self._raw_of(self.console.last_sent["arm"]["elbow_flex"])), 1400)  # past the margin, rising
+
+
+class RollServoWrapTestCase(ConsoleAppBase):
+    """2026-12-31 00:10 UTC: the wrist rested at raw 3935, gravity swung it over the wrap to raw 494,
+    and the circle ramp's goals — folded across the wrap — made the servo run +4000 counts the long
+    way at full speed, then again every ~25 s. The servo's loop is linear in 0..4095."""
+
+    def make_console(self):
+        console = super().make_console()
+        console.sink = RawRollSink(494, follow=True)
+        return console
+
+    async def _on(self):
+        resp = await self.client.post("/api/torque", json={"on": True})
+        self.assertEqual(resp.status, 200)
+
+    @staticmethod
+    def fold(value):
+        return int(round((value + 100.0) / 200.0 * 4095)) % 4096
+
+    async def test_a_goal_across_the_wrap_is_never_written(self):
+        await self._on()  # holding at raw 494
+        await self.client.post("/api/action", json={"arm": {"wrist_roll": 92.2}})  # raw 3935: the other side
+        for _ in range(120):
+            self.console.tick()
+        self.assertTrue(450 <= self.console.sink.raw["wrist_roll"] <= 550)  # the wrist stayed put: no lap
+        snap = await (await self.client.get("/api/state")).json()
+        self.assertEqual(snap["roll_wrap"]["want"], 3935)
+        self.assertEqual(snap["roll_wrap"]["here"], 494)
+        self.assertIn("折り返し点", snap["error"])
+        self.assertIn("遠回り 約 302°", snap["error"])
+
+    async def test_a_plain_hold_follows_the_wrist_over_the_wrap(self):
+        self.console.sink = RawRollSink(3935, follow=False)
+        await self._on()
+        self.console.sink.raw["wrist_roll"] = 494  # gravity carried it over the wrap right after torque ON
+        for _ in range(3):
+            self.console.tick()
+        self.assertLessEqual(abs(self.fold(self.console.targets["wrist_roll"]) - 494), 60)  # same side as the wrist
+        snap = await (await self.client.get("/api/state")).json()
+        self.assertIsNone(snap["roll_wrap"])
+        self.assertIsNone(snap["error"])
+
+    async def test_the_long_way_ramps_in_raw_counts_and_never_crosses_the_wrap(self):
+        await self._on()
+        await self.client.post("/api/action", json={"arm": {"wrist_roll": 92.2}})  # raw 3935, held
+        self.console.tick()
+        self.assertIsNotNone(self.console._roll_wrap)
+        resp = await self.client.post("/api/roll", json={"long_way": True})
+        self.assertEqual(resp.status, 200)
+        steps, last = [], 494
+        for _ in range(800):
+            self.console.tick()
+            here = self.console.sink.raw["wrist_roll"]
+            steps.append(abs(here - last))
+            last = here
+        self.assertLessEqual(max(steps), 6)  # the ramp's pace (6.25 counts a tick), no lap
+        self.assertEqual(last, 3935)  # arrived the long way: 494 up to 3935, never past 0/4095
+        self.assertFalse(self.console._roll_long_way)
+        self.assertIsNone(self.console.error)
+        resp = await self.client.post("/api/roll", json={"long_way": True})
+        self.assertEqual(resp.status, 409)  # nothing is across the wrap any more
 
 
 class RollWrapTestCase(ConsoleAppBase):

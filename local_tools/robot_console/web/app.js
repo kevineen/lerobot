@@ -215,6 +215,15 @@ function render(s) {
   const banner = s.error || mismatchText;
   errbar.hidden = !banner;
   errbar.textContent = banner || "";
+  // the wrist roll rests across the raw 0/4095 wrap from its target: the servo cannot take the
+  // short way, the console holds it — the long way round is an explicit choice
+  const rollbar = $("rollbar");
+  rollbar.hidden = !s.roll_wrap || !!s.roll_long_way;
+  if (s.roll_wrap) {
+    $("rollText").textContent = "wrist_roll: 目標 raw " + s.roll_wrap.want + " は折り返し点の向こう側 (現在 " + s.roll_wrap.here +
+      "、遠回り 約 " + Math.round(Math.abs(s.roll_wrap.want - s.roll_wrap.here) / 4096 * 360) + "°)。";
+    $("rollLongWayBtn").onclick = () => post("/api/roll", { long_way: true }).catch((err) => showToast(err.message));
+  }
 
   const torqueBtn = $("torqueBtn");
   torqueBtn.textContent = s.torque ? "トルク OFF" : "トルク ON";
@@ -259,13 +268,13 @@ function render(s) {
     $("camOff").hidden = false;
   }
 
-  // goal speed: normalized units per tick -> deg/s on the shoulder (the server knows the calibration;
-  // about 33 deg/s per unit at 30 Hz is the estimate for a dry run)
+  // goal speed: reference units per tick (12.5 raw counts each, whatever the calibrated range —
+  // a floor box shrinks the range, not the motion) -> deg/s; lead caps are shown in counts too
   const speedSel = $("speedSel");
   if (document.activeElement !== speedSel && s.speed !== null && s.speed !== undefined) selectNumber(speedSel, s.speed);
   $("speedNote").textContent = (s.speed === null || s.speed === undefined ? "" : "肩で約 " + shoulderDegS(s) + "°/s") +
-    " ・目標の先行上限 " + s.lead_cap +
-    Object.keys(s.lead_by_joint || {}).map((n) => " (" + (JOINT_LABELS[n] || n) + " " + s.lead_by_joint[n] + ")").join("") +
+    " ・目標の先行上限 " + s.lead_cap + " (≈ " + Math.round(s.lead_cap * 12.5) + " counts)" +
+    Object.keys(s.lead_by_joint || {}).map((n) => " (" + (JOINT_LABELS[n] || n) + " " + s.lead_by_joint[n] + " ≈ " + Math.round(s.lead_by_joint[n] * 12.5) + " counts)").join("") +
     (s.servo_p_gain === null || s.servo_p_gain === undefined
       ? ""
       : " ・P ゲイン " + (typeof s.servo_p_gain === "object"
@@ -278,12 +287,12 @@ function render(s) {
           : s.servo_speed_cap));
 
   const fk = s.fk;
-  $("fkNow").textContent = fk
+  $("fkNow").textContent = (fk
     ? "FK（現在姿勢）: 指先 " + fk.tip_cm.toFixed(1) + " cm ・ 手の付け根の板 " + fk.plate_cm.toFixed(1) +
       " cm ・ 手の取付部 " + fk.hand_mount_cm.toFixed(1) + " cm"
     : s.fk_error
       ? "FK: 使えません — " + s.fk_error
-      : "FK: –（実機接続時に表示）";
+      : "FK: –（実機接続時に表示）") + floorText(s);
   $("rawLine").textContent = rawText(s);
   const measured = s.home_measured;
   $("measureOut").textContent = measured
@@ -484,6 +493,21 @@ function servoText(servo) {
       " ・ 位置 " + f(r, "Min_Position_Limit") + "–" + f(r, "Max_Position_Limit") +
       " ・ 負荷 " + f(r, "Present_Load") + " ・ 電流 " + f(r, "Present_Current");
   }).join("\n");
+}
+
+// -- pose-dependent floor guard (local_tools/floor_guard.py) ---------------------
+// 実機はサーボが全範囲なので、この FK のチェックだけが床避け。実機でガードなし = トルク ON を拒否
+
+function floorText(s) {
+  if (s.robot === "none") return "";  // dry run: nothing to protect
+  if (!s.floor_guard) return " ・ 床ガード: なし — 実機はトルク ON を拒否します (build_pose_fk_cache.py を再実行)";
+  const margin = Number(s.floor_margin_cm).toFixed(0);
+  const c = s.floor_clearance_cm;
+  if (c === null || c === undefined || Number.isNaN(Number(c))) return " ・ 床ガード: 余裕 " + margin + " cm (測定中)";
+  const cm = (v) => (v === null || v === undefined || Number.isNaN(Number(v)) ? "–" : Number(v).toFixed(1));
+  const low = Number(c) < Number(s.floor_margin_cm);
+  return " ・ 床ガード: 腕の最低 " + cm(s.floor_arm_cm) + " cm ・ 手の最低 " + cm(s.floor_hand_cm) + " cm (余裕 " + margin + " cm)" +
+    (s.floor_hold ? " ■ 低くなる目標を止めています" : low ? " ▲ 余裕より低い (上へは動けます)" : "");
 }
 
 // -- raw counts of the present pose -------------------------------------------

@@ -84,6 +84,48 @@ class PoseFkTest(unittest.TestCase):
             with self.subTest(pose=name):
                 self.assertAlmostEqual(self.fk.heights(raw)["tip_cm"], measured, delta=1.5)
 
+    def test_clearance_matches_floor_limits(self):
+        """PoseFk.clearance is the number floor_limits.py shrinks a box for — the same voxel-reduced
+        point sets, moved with numpy: identical to FloorModel.min_clearance on the poses that matter
+        (the limp pose, the home, the lowest corner of a box, a pose through the table) and on
+        random ones. The console guards every goal with it (2026-12-31)."""
+        if not HAVE_MUJOCO:
+            self.skipTest("MuJoCo が必要")
+        sys.path.insert(0, os.path.dirname(ROBOT_CONSOLE_DIR))
+        from floor_limits import FloorModel
+
+        self.assertTrue(self.fk.has_clearance(), "pose_fk_cache.json has no clearance point sets: rebuild it")
+        floor = FloorModel(MODEL_DIR)  # the table moved by the caller's calibration is not needed for the points
+        for name, raw in (
+            ("limp", [1991, 3297, 767, 902, 80]),
+            ("home", [1991, 2589, 1545, 1793, 82]),
+            ("box corner", [1991, 2503, 1481, 1937, 2048]),
+            ("through the table", [1991, 2589, 763, 1793, 2047]),
+        ):
+            with self.subTest(pose=name):
+                self.assertAlmostEqual(self.fk.clearance(raw), floor.min_clearance(raw), places=6)
+        rng = np.random.default_rng(3)
+        for _ in range(20):
+            raw = [rng.uniform(LIMITS[j][0], LIMITS[j][1]) for j in ARM_JOINTS]
+            self.assertAlmostEqual(self.fk.clearance(raw), floor.min_clearance(raw), places=6)
+
+    def test_clearance_parts_split_the_arm_from_the_hand(self):
+        """min(arm, hand) is the clearance. The arm's number is the shoulder housing — much the same
+        at the limp pose and at home — so the hand's own number is what tells the user how close the
+        hand is: well up at home, low at the box corner."""
+        limp = [1991, 3297, 767, 902, 80]
+        home = [1991, 2589, 1545, 1793, 82]
+        corner = [1991, 2503, 1481, 1937, 2048]
+        for raw in (limp, home, corner):
+            arm, hand = self.fk.clearance_parts(raw)
+            self.assertAlmostEqual(min(arm, hand), self.fk.clearance(raw), places=9)
+        arm_limp, _ = self.fk.clearance_parts(limp)
+        arm_home, hand_home = self.fk.clearance_parts(home)
+        _, hand_corner = self.fk.clearance_parts(corner)
+        self.assertAlmostEqual(arm_home, arm_limp, delta=0.01)  # 8.3 vs 7.7 cm
+        self.assertGreater(hand_home, 0.20)  # 22.8 cm
+        self.assertLess(hand_corner, 0.07)  # 5.6 cm
+
     def test_a_changed_model_is_refused(self):
         """The cache carries the model files' digests: a model that changed since must not be used silently."""
         import shutil

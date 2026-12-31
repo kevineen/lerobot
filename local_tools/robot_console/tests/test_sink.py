@@ -233,7 +233,9 @@ class ConsoleSinkBeforeConnect(unittest.TestCase):
         sink.robot = StubRobot()
         sink.servo_speed_cap = "auto"
         console._apply_speed_cap()
-        self.assertEqual(sink.servo_speed_cap["shoulder_lift"], max(1, round(0.9 * 0.5 * 30 * 1.7637 * 4096 / 360 / 15)))
+        # the cap follows the count-based speed (12.5 counts per unit, the same for every joint), not the
+        # stub's wider range: a floor box must not change how fast the arm moves
+        self.assertEqual(sink.servo_speed_cap["shoulder_lift"], max(1, round(0.9 * 0.5 * 12.5 * 360 / 4096 * 30 * 4096 / 360 / 15)))
 
 
 class ConsoleSinkTorque(unittest.TestCase):

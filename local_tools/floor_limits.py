@@ -1,6 +1,13 @@
 #!/usr/bin/env python
 """Floor-avoidance joint limits for the SO-102 + AmazingHand, computed from the MJCF.
 
+Optional since 2026-12-31: the floor avoidance in daily use is the pose-dependent guard
+(`local_tools/floor_guard.py` — the console and the hand teleop look every goal up in the numpy
+FK before sending it, with the servos back on their full ranges), because no rectangle holds both
+the home pose and the folded resting pose the arm must be *started* from (see the last paragraph
+of this docstring). This tool still computes a box, for whoever wants the servos themselves to
+refuse out-of-range goals, and its `FloorModel` is the reference the guard's point sets come from.
+
 Samples the calibrated joint space on the integrated MJCF (the same model the hand-tracking
 teleop runs its IK on; the base frame z = 0 is the surface the arm stands on), measures the
 clearance of the fingertips and of every arm/hand collision mesh, and shrinks the calibrated
@@ -24,9 +31,17 @@ height at the seed pose measured with a ruler on the real arm: the lowest finger
 fingers held straight (`--home-tip-cm`) or the lowest point of the hand's mounting plate
 (`--home-wrist-cm`).
 
+The box is one rectangle per joint, so it has to contain every pose the arm must be *started*
+from: with the limits in the servos' EEPROM a joint resting outside them cannot be energised
+without jumping to the edge, and torque OFF parks the arm wherever gravity puts it (lift on its
+stop, forearm folded, hand hanging). The plain search grows outward from the home and may shut
+that resting pose out — `--cap JOINT:LO..HI` trades reach on one side for a lower edge on another
+(repeatable; the box is grown inside the caps, the default is the calibrated range).
+
 Usage:
     python floor_limits.py                       # report only (read-only, no hardware)
     python floor_limits.py --margin 0.05 --home-wrist-cm 35 --apply   # rewrite the calibration JSON (backup first)
+    python floor_limits.py --margin 0.05 --cap elbow_flex:754..1900 --cap wrist_flex:894..3200   # shaped search
     python floor_limits.py --write-eeprom --arm-port /dev/serial/by-id/...   # servo EEPROM (user present!)
     python floor_limits.py --restore-eeprom local_tools/logs/calibration_backup_<ts>.json
 """
@@ -357,6 +372,30 @@ def in_box(counts, box):
     return all(box[j][0] <= c <= box[j][1] for j, c in zip(SHRINK_JOINTS, counts[:3]))
 
 
+def apply_caps(limits, caps):
+    """Narrow the search limits with `JOINT:LO..HI` strings; the box is grown inside the result.
+
+    A cap outside the calibrated range is clipped to it (it cannot widen the search). Raises
+    ValueError for a malformed cap, an unknown joint, or a cap that leaves no span."""
+    capped = {j: tuple(float(v) for v in limits[j]) for j in SHRINK_JOINTS}
+    for cap in caps:
+        joint, sep, span = cap.partition(":")
+        lo_s, sep2, hi_s = span.partition("..")
+        try:
+            lo, hi = float(lo_s), float(hi_s)
+            if not (sep and sep2 and lo < hi):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"--cap {cap!r} is not of the form JOINT:LO..HI") from None
+        if joint not in capped:
+            raise ValueError(f"--cap {cap!r}: '{joint}' is not one of {', '.join(SHRINK_JOINTS)}")
+        clipped = (max(capped[joint][0], lo), min(capped[joint][1], hi))
+        if clipped[0] >= clipped[1]:
+            raise ValueError(f"--cap {cap!r} leaves no range for {joint} (calibrated {capped[joint]})")
+        capped[joint] = clipped
+    return capped
+
+
 def tighten_box(samples, box, margin, lattice=64, min_span=150.0):
     """Pull box edges inward past the violating configs a verification scan found (no FK).
 
@@ -434,6 +473,14 @@ def main():
     ap.add_argument("--random", type=int, default=2000, help="random extra configs per verification scan")
     ap.add_argument("--seed", type=Path, default=None, metavar="JSON", help="seed pose JSON with raw counts (default: local_tools/config/home_pose.json)")
     ap.add_argument(
+        "--cap",
+        action="append",
+        default=[],
+        metavar="JOINT:LO..HI",
+        help="keep the search inside these counts for one joint, repeatable (e.g. elbow_flex:754..1900): trade "
+        "reach on one side for a lower edge on another, so the arm's resting pose stays inside the box",
+    )
+    ap.add_argument(
         "--home-tip-cm",
         type=float,
         default=None,
@@ -487,6 +534,15 @@ def main():
         return 1
     print(f"shoulder_pan is vertical (clearance at both ends: {min(a, b):.3f} m) — excluded from the search")
 
+    try:
+        capped = apply_caps(box0, args.cap)
+    except ValueError as exc:
+        print(f"ABORT: {exc}")
+        return 1
+    caps_active = {j: list(v) for j, v in capped.items() if tuple(v) != tuple(float(x) for x in box0[j])}
+    if caps_active:
+        print(f"search kept inside --cap: {caps_active} (calibrated range elsewhere)")
+
     # the seed pose anchors the safe box: the recorded home pose by default
     rng = np.random.default_rng(0)
     seed_fpath = Path(args.seed) if args.seed else LOCAL_TOOLS_DIR / "config" / "home_pose.json"
@@ -507,6 +563,10 @@ def main():
     seed5 = [float(seed_raw[j]) for j in ARM_JOINTS]
     seed = seed5[1:4]
     print(f"seed pose: {seed_source} — {dict(zip(ARM_JOINTS, [round(s) for s in seed5]))}")
+    if not in_box(seed, capped):
+        outside = {j: (round(s), capped[j]) for j, s in zip(SHRINK_JOINTS, seed) if not capped[j][0] <= s <= capped[j][1]}
+        print(f"ABORT: the seed pose lies outside the --cap limits {outside} — the box is grown from the seed.")
+        return 1
     tip_cm = model.tip_height(seed5) * 100
     hand_cm = model.hand_mount_position(seed5)[2] * 100
     base_cm = model.hand_base_height(seed5) * 100
@@ -546,7 +606,7 @@ def main():
         print("ABORT: the seed pose itself dips below the margin — record a higher home pose (--seed) or lower --margin.")
         return 1
 
-    limits = box0
+    limits = capped
     box = None
     for half in (60.0, 30.0, 12.0, 4.0):
         cand = {
@@ -598,6 +658,7 @@ def main():
         "seed_wrist_cm_fk": float(base_cm),
         "seed_tip_cm_measured": measured.get("tip"),
         "seed_wrist_cm_measured": measured.get("wrist"),
+        "caps": caps_active,
         "before": {},
         "after": {},
         "worst": {},
@@ -658,7 +719,9 @@ def apply_ranges(calib_fpath: Path, calibration: dict, after: dict):
     print(f"  previous calibration backed up to {backup}")
     print("  this clamps every normalized goal write in teleop / record / inference / console (bus level).")
     print("  console: home / park / raw targets outside the box are clamped to its edge (a folded park pose")
-    print("  ends at the box edge); torque ON is refused from a pose outside the box — place the arm inside by hand.")
+    print("  ends at the box edge); torque ON is refused from a pose outside the box — the arm must be placed")
+    print("  inside by hand (keep the hanging wrist inside the box, e.g. with --cap, so only the forearm")
+    print("  needs lifting).")
 
 
 def write_eeprom(arm_port: str, calibration: dict, label: str = "") -> int:

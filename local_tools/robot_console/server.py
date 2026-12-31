@@ -36,6 +36,10 @@ Safety rules learned from F-20261230-02 (at torque ON the arm rushed into the fl
     to full speed (185–350°/s measured, then over the vertical).
   * After a bus outage nothing moves again by itself: the goals are dropped when the sends have
     failed for `SEND_OUTAGE_TICKS` ticks, and a recovered bus is reported, not resumed.
+  * A failed send never cuts the torque (the servos hold their last goal; going limp drops the
+    arm where it is — 2026-12-30 23:58 UTC): after `SEND_FAIL_GRACE_TICKS` the console asks for
+    a hand under the arm before the user switches the torque off. Heat and a collapsed supply
+    are the only automatic cuts.
 
 Servo behaviour learned on 2026-12-30 (10:47–12:32 UTC), see ConsoleState.LEAD:
   * A loaded Feetech servo needs a goal about 50 counts ahead before it moves at all; with 25 it
@@ -69,8 +73,10 @@ LOG_DIR = HERE.parent / "logs"
 HAND_TELEOP_DIR = HERE.parent / "hand_teleop"
 sys.path.insert(0, str(HAND_TELEOP_DIR))
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))  # local_tools: floor_guard
 
 import robot_io as hand_teleop_robot_io  # noqa: E402  (after sys.path setup)
+from floor_guard import FloorGuard, load_floor_guard  # noqa: E402
 from limits import Limits, LimitsError  # noqa: E402
 from mapping import ARM_JOINTS, FINGERS  # noqa: E402
 
@@ -768,6 +774,15 @@ class ConsoleState:
         self._send_fail_streak = 0  # consecutive ticks whose send failed
         self._outage = False  # the sends failed so long that the goals were dropped
         self._stall = {}  # joint -> [ticks at the lead cap, present when it got there]
+        #: pose-dependent floor avoidance (set once the FK is loaded; None = no FK, unprotected)
+        self.floor_guard = None
+        self.floor_hold = False  # the last goal was held back by the floor guard
+        self.present_clearance = None  # lowest point of the arm at the present pose [cm], for the readout
+        self.present_clearance_parts = None  # (arm_cm, hand_cm) of the present pose: the hand's own height
+        self._clearance_tick = 0  # the present clearance is computed every 10th tick (1.9 ms each)
+        self._roll_wrap = None  # the roll's goal lies across the raw wrap from the present (held)
+        self._roll_long_way = False  # the user asked for the long way round to such a target
+        self._hold_seed = None  # the torque-ON hold targets (a hold re-seeds itself after a wrap)
         self._stage_queue = []  # stages of a glide (home, park) not released yet: lists of joint names
         self._deferred = {}  # joint -> its goal, sent once the stages before it have arrived
         self.temp_max_c = 60.0  # above this the goals are dropped (a stalled servo heats up)
@@ -815,14 +830,24 @@ class ConsoleState:
     #: shoulder did the same behind the vertical (goal 44 counts ahead for 20 s, 0 counts). A stalled
     #: joint only moves when the error is large enough, so both get twice the lead: 100 counts, 8.8 deg.
     LEAD_BY_JOINT = {"elbow_flex": 8.0, "shoulder_lift": 8.0}
+    #: raw counts per normalized unit that `speed`, `LEAD` and `LEAD_BY_JOINT` are written in: the
+    #: arm's calibrated ranges before a floor box (≈2500 counts over 200 units). A box shrinks a
+    #: joint's calibrated range — the 2026-12-30 23:21 box left elbow_flex 419 counts (2.1 per unit)
+    #: and shoulder_lift 794 (4.0) — and with it the counts behind "4 units": the lead fell from
+    #: 50/100 counts to 8/16, the speed from 16 to 3–5 deg/s, and the loaded elbow and shoulder
+    #: stalled at every glide (console_ticks_20261230_233433: elbow goal 17 counts ahead, 0 counts
+    #: for 60 s). Speed and lead are therefore scaled per joint by this reference over the joint's
+    #: own calibrated counts per unit (`_unit_scale`), so a box changes where the arm may go, not
+    #: how it moves.
+    REF_COUNTS_PER_UNIT = 12.5
     #: the arm must be within this many raw counts of the saved home pose to record a ruler measurement
     MEASURE_TOL_COUNTS = 30
     #: a ruler measurement this far from the FK height means the simulated arm is not the real one
     MEASURE_TOL_CM = 5.0
 
     def set_speed(self, value) -> float:
-        """How far the goals move per tick (normalized units): the glides to home and every
-        slider motion are paced by it."""
+        """How far the goals move per tick (reference units, see REF_COUNTS_PER_UNIT): the glides to
+        home and every slider motion are paced by it."""
         value = float(value)
         low, high = self.SPEED_RANGE
         if not low <= value <= high:
@@ -831,6 +856,7 @@ class ConsoleState:
             self.speed = value
             if self.auto_speed_cap:
                 self._apply_speed_cap()
+            self._sync_fork_clip()
         return value
 
     def _apply_speed_cap(self):
@@ -847,15 +873,39 @@ class ConsoleState:
             self.sink.set_servo_speed_cap(cap)
         return cap
 
+    def _unit_scale(self, joint: str | None) -> float:
+        """Reference units -> the joint's normalized units: `REF_COUNTS_PER_UNIT` over the joint's
+        calibrated counts per unit (1 in a dry run, where 12.5 counts are a unit)."""
+        per_unit = self.sink.degrees_per_unit() if hasattr(self.sink, "degrees_per_unit") else None
+        if not per_unit or not per_unit.get(joint):
+            return 1.0
+        return self.REF_COUNTS_PER_UNIT / (per_unit[joint] * 4096.0 / 360.0)
+
+    def _speed_units(self, joint: str) -> float:
+        """`speed` in the joint's normalized units per tick."""
+        return self.speed * self._unit_scale(joint)
+
     def _lead_cap(self, joint: str | None = None) -> float:
-        return max(self.LEAD, self.LEAD_BY_JOINT.get(joint, 0.0))
+        return max(self.LEAD, self.LEAD_BY_JOINT.get(joint, 0.0)) * self._unit_scale(joint)
+
+    def _sync_fork_clip(self):
+        """The fork clips every goal to its normalized present +- `max_relative_target`. A float —
+        the largest of the console's per-joint leads in units (4 units were 8 counts on a 419-count
+        elbow): the console's own count-based clamp is tighter and comes first. It must NOT be a
+        dict: the fork demands the dict's keys to equal the keys of each action, and the console
+        sends partial actions (the roll is written raw, held joints are skipped) — with a dict every
+        send raised "max_relative_target keys must match those of goal_present_pos", 60 failed
+        sends later the torque was cut and the arm dropped (2026-12-30 23:58 UTC)."""
+        robot = getattr(self.sink, "robot", None)
+        if robot is None or not getattr(self.sink, "degrees_per_unit", None) or not self.sink.degrees_per_unit():
+            return
+        clip = float(max(max(self._lead_cap(joint), self._speed_units(joint)) for joint in ARM_JOINTS))
+        robot.config.max_relative_target = clip
+        return clip
 
     def speed_deg_s(self):
-        """`speed` in deg/s per joint from the calibration ranges (None in a dry run)."""
-        per_unit = self.sink.degrees_per_unit() if hasattr(self.sink, "degrees_per_unit") else None
-        if not per_unit:
-            return None
-        return {joint: self.speed * per_unit[joint] * self.control_hz for joint in ARM_JOINTS}
+        """`speed` in deg/s (the same for every joint: it is set in counts, see REF_COUNTS_PER_UNIT)."""
+        return {joint: self.speed * self.REF_COUNTS_PER_UNIT * 360.0 / 4096.0 * self.control_hz for joint in ARM_JOINTS}
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -875,6 +925,7 @@ class ConsoleState:
         self.connected = True
         if self.auto_speed_cap:
             self._apply_speed_cap()
+        self._sync_fork_clip()
         if hasattr(self.sink, "torque_off"):
             try:
                 self.sink.torque_off()
@@ -924,6 +975,8 @@ class ConsoleState:
                     self._stage_queue = [[j for j in stage if j != joint] for stage in self._stage_queue]
                     self._stage_queue = [stage for stage in self._stage_queue if stage]
                 self.wanted = wanted
+                if self._hold_seed is not None and any(self._hold_seed.get(j) != wanted.get(j) for j in arm):
+                    self._hold_seed = None
             if fingers:
                 unknown = [key for key in fingers if key not in FINGERS]
                 if unknown:
@@ -931,12 +984,24 @@ class ConsoleState:
                 for name, value in fingers.items():
                     self.fingers[name] = min(1.0, max(0.0, float(value)))
 
+    #: torque ON without an active floor guard is refused on the real robot unless set explicitly
+    allow_no_floor_guard = False
+
     def torque_on(self):
         with self._lock:
             if not self.connected:
                 raise RuntimeError("ロボット未接続です")
             if self.estop:
                 raise RuntimeError("ESTOP 中です。先に解除してください")
+            # the servos are on their full ranges: without the pose check nothing keeps the hand
+            # out of the floor (2026-12-31, the box replaced by this guard)
+            if getattr(getattr(self.sink, "robot", None), "bus", None) is not None and not self.allow_no_floor_guard:
+                if self.floor_guard is None or not self.floor_guard.active:
+                    raise TorqueRefused(
+                        "床避けの FK が使えません (キャッシュに床クリアランスがありません)。サーボは全範囲なのでトルク ON を拒否します。"
+                        "コンソールを止めて local_tools/robot_console/build_pose_fk_cache.py を再実行するか、"
+                        "--allow-no-floor-guard で明示的に外してください"
+                    )
         try:
             self._check_temperature()
             if self.auto_speed_cap:
@@ -970,6 +1035,8 @@ class ConsoleState:
             self.targets = targets
             self.torque = True
             self.error = None
+            self._hold_seed = None if self.auto_home else dict(targets)
+            self._roll_long_way = False
             self._low_volt_since = None
             self._send_fail_streak = 0
             self._outage = False
@@ -1041,8 +1108,11 @@ class ConsoleState:
         save_park_pose(raw, self._homing_offsets())
         return raw
 
-    #: a glide's stage is released once every joint before it is this close to its goal
-    GLIDE_ARRIVED = 2.0
+    #: a glide's stage is released once every joint before it is this close to its goal (reference
+    #: units = 50 counts, scaled per joint like speed and lead: under the hand's weight the elbow
+    #: sits 13–16 counts behind its goal, the flex 33 past it and the hanging roll 42 (2026-12-31
+    #: 00:21 UTC, console_ticks_20261231_002143), so 25 counts never released the roll's stage)
+    GLIDE_ARRIVED = 4.0
 
     def _start_glide(self, targets: dict, stages: list):
         """A glide in stages: `stages` is a list of joint lists in order; the joints of the first
@@ -1052,30 +1122,61 @@ class ConsoleState:
         self._deferred = {joint: targets.pop(joint) for stage in stages for joint in stage}
         self._stage_queue = [list(stage) for stage in stages]
         self.wanted = targets
+        self._hold_seed = None
 
     def _advance_stages(self, present):
         """Release the next stage of a glide once the joints before it have arrived."""
         if not self._stage_queue or not self.wanted:
             return
         released = [j for j in ARM_JOINTS if j not in self._deferred and self.wanted.get(j) is not None]
-        if any(self._distance(j, present.get(j, 0.0), self.wanted[j]) > self.GLIDE_ARRIVED for j in released):
+        arrived = {j: self.GLIDE_ARRIVED * self._unit_scale(j) for j in released}
+        if any(self._distance(j, present.get(j, 0.0), self.wanted[j]) > arrived[j] for j in released):
             return
         for joint in self._stage_queue.pop(0):
             value = self._deferred.pop(joint, None)
             if value is not None:
                 self.wanted[joint] = value
 
+    def _floor_check(self, targets, present_norm, present_raw):
+        """Pose-dependent floor avoidance: a goal whose lowest point would come closer to the floor
+        than the margin is not sent — the last safe goals (or the present pose) are held instead and
+        the user is told (2026-12-31: replaces the per-joint box, so the arm can start folded). An
+        arm that already rests under the margin (laid on the table before the torque went on) may
+        still rise: a goal that stays or rises from the higher of the present pose and the last
+        goal sent goes through."""
+        self.floor_hold = False
+        guard = self.floor_guard
+        bus = getattr(getattr(self.sink, "robot", None), "bus", None)
+        if guard is None or bus is None or not guard.active or any(present_raw.get(j) is None for j in ARM_JOINTS):
+            return targets
+        ok, clearance = guard.check_goal(bus.calibration, targets, present_raw)
+        if not ok:
+            last = self.targets or {}
+            last_cm = guard.check_goal(bus.calibration, last, present_raw)[1] if last else float("nan")
+            reference = guard.rise_reference(present_raw, last_cm)
+            ok = clearance >= reference - guard.LEVEL_TOL_CM  # False against NaN
+        if ok:
+            if self.error and self.error.startswith("床避け:"):
+                self.error = None  # the goal is clear of the floor again (or on its way up)
+            return targets
+        held = {joint: (self.targets or {}).get(joint) for joint in ARM_JOINTS}
+        if any(value is None for value in held.values()):
+            held = {joint: present_norm.get(joint) for joint in ARM_JOINTS}  # nothing sent yet: stay where the arm is
+        self.floor_hold = True
+        self.error = guard.blocked(clearance, low=reference < guard.margin_m * 100.0)
+        return held
+
     def _watch_stall(self, present):
         """A joint whose goal has sat at the lead cap without the joint moving is held where it is:
         the servo would otherwise keep pushing (and heating up) until somebody notices."""
         for joint in ARM_JOINTS:
-            lead = max(self._lead_cap(joint), self.speed)
+            lead = max(self._lead_cap(joint), self._speed_units(joint))
             want, goal, here = self.wanted.get(joint), self.targets.get(joint), present.get(joint)
             if want is None or goal is None or here is None or self._distance(joint, goal, here) < 0.9 * lead:
                 self._stall.pop(joint, None)
                 continue
             count, since = self._stall.get(joint, (0, here))
-            if self._distance(joint, here, since) >= self.STALL_MOVE:
+            if self._distance(joint, here, since) >= self.STALL_MOVE * self._unit_scale(joint):  # 3 counts
                 count, since = 0, here
             count += 1
             if count >= self.STALL_TICKS:
@@ -1407,6 +1508,14 @@ class ConsoleState:
                 "servo_p_gain": getattr(self.sink, "servo_p_gain", None),
                 "temperatures": temps,
                 "roll_deferred": "wrist_roll" in self._deferred,
+                "roll_wrap": dict(self._roll_wrap) if self._roll_wrap else None,
+                "floor_clearance_cm": None if self.present_clearance != self.present_clearance else self.present_clearance,
+                "floor_arm_cm": None if not self.present_clearance_parts else self.present_clearance_parts[0],
+                "floor_hand_cm": None if not self.present_clearance_parts else self.present_clearance_parts[1],
+                "floor_margin_cm": self.floor_guard.margin_m * 100.0 if self.floor_guard else None,
+                "floor_guard": bool(self.floor_guard and self.floor_guard.active),
+                "floor_hold": self.floor_hold,
+                "roll_long_way": self._roll_long_way,
                 "stages_pending": [list(stage) for stage in self._stage_queue],
                 "fk": fk,
                 "fk_error": self.fk_error,
@@ -1422,17 +1531,20 @@ class ConsoleState:
 
     # -- tick log -----------------------------------------------------------
 
-    #: consecutive failed sends tolerated before the torque is cut. One corrupted status packet
-    #: is common on this bus under load, and while nothing new arrives the servos hold their last
-    #: goal (at most max_relative_target ahead of where they were) — cutting at the first error is
-    #: what drops a raised arm (F-20261230-01 had no grace at all)
+    #: consecutive failed sends after which the message becomes the instruction to support the arm
+    #: before switching the torque off by hand. A failed send never cuts the torque: while nothing
+    #: new arrives the servos hold their last goal, and a console that goes limp drops the arm
+    #: wherever it is (F-20261230-01 cut at the first error; 2026-12-30 23:58 UTC a console bug
+    #: failed every send for 2 s, the cut at 60 dropped a raised arm onto the floor). Only heat and
+    #: a collapsed supply cut the torque
     SEND_FAIL_GRACE_TICKS = 60
     #: a temperature reading this far above the previous one is a corrupted packet, not physics
     TEMP_JUMP_C = 25
     #: a joint whose goal sits at the lead cap this many ticks without the joint moving is held
     #: where it is (11:12 UTC: the elbow pushed 50 counts ahead for 8 minutes and got hot)
     STALL_TICKS = 90
-    #: this much present movement (normalized) restarts the stall count
+    #: this much present movement (reference units = 3 counts, scaled per joint like the lead)
+    #: restarts the stall count
     STALL_MOVE = 0.25
     #: consecutive failed sends after which the goals are dropped: whatever the servos keep doing
     #: until the bus returns is bounded by the last goal, and nothing resumes by itself when it
@@ -1491,7 +1603,7 @@ class ConsoleState:
             return norm, raw
         return {j: float(v) for j, v in self.sink.current_joints().items()}, None
 
-    def _ramped(self, present):
+    def _ramped(self, present, raw=None):
         """The goals for this tick: each one moves at most `speed` from what was sent last toward
         the wanted value, and never leads the present pose by more than `LEAD`. This is the speed
         limit — the fork's max_relative_target only caps how far a goal may lead, and a servo with
@@ -1513,7 +1625,8 @@ class ConsoleState:
                 continue
             if goal is None:
                 goal = here  # first tick after a hold or a freeze: start from where the arm is
-            lead = max(self._lead_cap(joint), self.speed)
+            speed = self._speed_units(joint)
+            lead = max(self._lead_cap(joint), speed)
             if joint == self.FULL_TURN_JOINT:
                 # A full turn, so the goal lives in an unwrapped frame (it may leave +-100; the
                 # sink folds it to raw counts). Only the step toward the wanted value is taken on
@@ -1521,15 +1634,82 @@ class ConsoleState:
                 # (the long way round). The goal itself is never re-based on the present: with
                 # `here + offset` every tick the joint had no stiffness and the hand swung on the
                 # roll axis for minutes (12:32 UTC, +-5 counts at 1.5 Hz).
-                goal += max(-self.speed, min(self.speed, self._circle(want - goal)))
+                goal += max(-speed, min(speed, self._circle(want - goal)))
                 off = self._circle(goal - here)
                 if abs(off) > lead:
                     goal = here + max(-lead, min(lead, off))
+                # ... but the servo's own loop is linear in 0..4095: a goal folded across the wrap is
+                # the long way round for it, at full speed. Hold the roll on the present's side then.
+                goal = self._guard_roll_wrap(goal, want, sent.get(joint), here, (raw or {}).get(joint))
             else:
-                goal += max(-self.speed, min(self.speed, want - goal))
+                goal += max(-speed, min(speed, want - goal))
                 goal = min(max(goal, here - lead), here + lead)
             out[joint] = goal
         return out
+
+    def _roll_range(self):
+        """[min, max] raw counts of the roll's calibration (None when the sink has none)."""
+        ranges = self.sink.calibration_ranges() if hasattr(self.sink, "calibration_ranges") else None
+        return ranges.get(self.FULL_TURN_JOINT) if ranges else None
+
+    def _fold_roll(self, value: float) -> int:
+        """A normalized roll goal -> raw counts, exactly as ConsoleSink._write_roll folds it."""
+        lo, hi = self._roll_range()
+        return int(round((value + 100.0) / 200.0 * (hi - lo) + lo)) % 4096
+
+    def _guard_roll_wrap(self, goal, want, last, here, here_raw):
+        """The roll servo takes the straight difference goal - present in 0..4095 (2026-12-31 00:10 UTC:
+        goal raw 4083 at present 21 ran the wrist +4062 counts, the long way, at full speed, and the
+        circle ramp set that up again every ~25 s). The circle ramp above may fold the goal across
+        the wrap from the present — the short way for the console is a full-speed lap for the servo.
+        Then: a plain hold (the torque-ON seed) is re-seeded on the present; a requested target is
+        held at the last goal on the present's side (or the present) and recorded for the message.
+        With `_roll_long_way` (the user asked for it) the goal ramps the long way in raw counts
+        instead — that path never crosses the wrap. Returns the goal to send."""
+        self._roll_wrap = None
+        if here_raw is None or self._roll_range() is None:
+            return goal
+        here_raw = int(here_raw)
+        want_raw = self._fold_roll(want)
+        if abs(want_raw - here_raw) <= 2048:
+            self._roll_long_way = False  # same side: the circle ramp is the servo's path from here
+            return goal
+        if self._hold_seed is not None and self._hold_seed.get(self.FULL_TURN_JOINT) == want:
+            self.wanted[self.FULL_TURN_JOINT] = here  # "hold" means where the arm is now
+            self._hold_seed = None
+            return here
+        if self._roll_long_way:
+            step = self._roll_step_raw(want_raw - here_raw, here_raw)
+            if abs(step) < 1:
+                self._roll_long_way = False
+            goal_raw = here_raw + step
+            return here + self._circle((goal_raw - here_raw) / (self._roll_range()[1] - self._roll_range()[0]) * 200.0)
+        last_raw = self._fold_roll(last) if last is not None else None
+        if last is not None and abs(last_raw - here_raw) <= 2048:
+            hold = last
+        else:
+            hold = here
+        self._roll_wrap = {"here": here_raw, "want": want_raw, "hold": self._fold_roll(hold)}
+        return hold
+
+    def roll_long_way(self):
+        """The user asked for the long way round to a roll target that lies across the raw wrap
+        (the servo cannot take the short way): the goal then ramps in raw counts, never crossing
+        0/4095, until the roll arrives."""
+        with self._lock:
+            if not self._roll_wrap:
+                raise ValueError("wrist_roll の目標は折り返し点をまたいでいません")
+            self._roll_long_way = True
+            if self.error and self.error.startswith("wrist_roll の目標"):
+                self.error = None
+
+    def _roll_step_raw(self, delta_raw, here_raw):
+        """One tick of the long way: `lead` counts toward the target, never past 0/4095."""
+        lo, hi = self._roll_range()
+        lead = max(self._lead_cap(self.FULL_TURN_JOINT), self._speed_units(self.FULL_TURN_JOINT)) / 200.0 * (hi - lo)
+        step = max(-lead, min(lead, delta_raw))
+        goal_raw = min(max(here_raw + step, lo), hi)
+        return goal_raw - here_raw
 
     @staticmethod
     def _circle(error: float) -> float:
@@ -1544,6 +1724,9 @@ class ConsoleState:
         restarts the ramp from the present pose)."""
         self.targets = None
         self.wanted = None
+        self._roll_wrap = None
+        self._roll_long_way = False
+        self._hold_seed = None
         self._stage_queue = []
         self._deferred = {}
 
@@ -1564,8 +1747,18 @@ class ConsoleState:
         try:
             present_norm, present_raw = self._read_present()
             with self._lock:
-                targets = self._ramped(present_norm)
+                targets = self._ramped(present_norm, present_raw)
+                targets = self._floor_check(targets, present_norm, present_raw)
                 fingers = dict(self.fingers)
+            if (
+                self._clearance_tick % 10 == 0
+                and self.floor_guard is not None
+                and self.floor_guard.active
+                and all(present_raw.get(j) is not None for j in ARM_JOINTS)  # a half-read pose is no pose
+            ):
+                self.present_clearance_parts = self.floor_guard.parts_cm([present_raw[j] for j in ARM_JOINTS])
+                self.present_clearance = min(self.present_clearance_parts)
+            self._clearance_tick += 1
             sent_arm = self.sink.send_arm(targets)
             sent_fingers = self.sink.send_fingers(fingers)
         except Exception as exc:  # noqa: BLE001
@@ -1575,6 +1768,16 @@ class ConsoleState:
             self._send_fail_streak = 0
             if self.error and self.error.startswith("指令の送信に失敗しています"):
                 self.error = None  # the streak is over
+            if self._roll_wrap:
+                w = self._roll_wrap
+                self.error = (
+                    f"wrist_roll の目標 (raw {w['want']}) は折り返し点 (0/4095) の向こう側にあります (現在 raw {w['here']}、"
+                    f"遠回り 約 {abs(w['want'] - w['here']) / 4096 * 360:.0f}°)。サーボは折り返し点を越えて近い方向には"
+                    "動けないので、roll は今の位置 (他の関節は通常どおり) で保持しています。手首を手で折り返し点の"
+                    "こちら側へ回すか、スライダーで遠回りに回してください"
+                )
+            elif self.error and self.error.startswith("wrist_roll の目標"):
+                self.error = None  # the roll is on its target's side again
             self.targets = targets
             self.last_sent = {"arm": sent_arm, "fingers": sent_fingers, "t": time.time()}
             self._watch_stall(present_norm)
@@ -1689,53 +1892,48 @@ class ConsoleState:
         with self._lock:
             if present and self._outage:
                 self._outage = False
-                self._send_fail_streak = 0
+                # the failure streak ends with a send that succeeds, not with a read: a console
+                # bug that fails every send while the bus answers (2026-12-30 23:58 UTC) must not
+                # look "recovered" every tick
                 self.error = (
-                    "通信が回復しました。腕はその場で保持しています（目標は解除済み）。"
-                    "「ホームへ移動」やスライダーで再開してください"
+                    "通信が回復しました（読み取りは成功。送信は次の指令で確認されます）。腕はその場で保持しています"
+                    "（目標は解除済み）。「ホームへ移動」やスライダーで再開してください。**トルク OFF は手で支えてから**"
                 )
         self._log_tick({}, raw)
 
     def _send_failed(self, exc):
+        """A failed send never cuts the torque: the servos keep their last goal (at most a lead ahead
+        of the arm), and a console that goes limp drops the arm wherever it is. After
+        SEND_OUTAGE_TICKS the goals are dropped (nothing moves by itself when the bus returns), after
+        SEND_FAIL_GRACE_TICKS the message turns into the instruction to support the arm before
+        switching the torque off by hand. Heat and a collapsed supply are the only automatic cuts."""
         with self._lock:
             self._send_fail_streak += 1
             streak = self._send_fail_streak
+            if streak >= self.SEND_OUTAGE_TICKS and not self._outage:
+                self._outage = True
+                self._freeze()
+                logger.error("send failed %d ticks in a row: dropping the goals", streak)
             if streak >= self.SEND_FAIL_GRACE_TICKS:
-                cut = True
+                # the servos keep their last goal: keep the torque, but nothing moves again by
+                # itself when the bus returns
+                self.error = (
+                    f"指令の送信に {streak} 回連続で失敗しています: {exc} — トルクは切っていません。"
+                    "サーボは最後の指令を保持、目標は解除済みです。通信が回復したら「ホームへ移動」で再開できます"
+                    "（送信エラーが続くならコンソールを再起動）。**腕が落ちるので、手で支えてから「トルク OFF」を押してください**"
+                )
+            elif self._outage:
+                self.error = (
+                    f"通信が途絶しています（{streak} 回連続で失敗）: {exc} — サーボは最後の指令を保持、"
+                    "目標は解除済みです。回復しても自動では動きません。**腕は持ち上がったままなので、"
+                    "トルク OFF は手で支えてから**"
+                )
             else:
-                cut = False
-                if streak >= self.SEND_OUTAGE_TICKS and not self._outage:
-                    self._outage = True
-                    self._freeze()
-                    logger.error("send failed %d ticks in a row: dropping the goals", streak)
-                if self._outage:
-                    # the servos keep their last goal (at most LEAD ahead of the arm): keep the
-                    # torque, but nothing moves again by itself when the bus returns
-                    self.error = (
-                        f"通信が途絶しています（{streak} 回連続で失敗）: {exc} — サーボは最後の指令を保持、"
-                        "目標は解除済みです。回復しても自動では動きません"
-                    )
-                else:
-                    if streak == 1:
-                        logger.warning("send failed, holding the last goal and retrying: %s", exc)
-                    self.error = (
-                        f"指令の送信に失敗しています（{streak} 回目。サーボは最後の指令を保持、再試行中）: {exc}"
-                    )
-                return
-            self.torque = False
-            self.error = None
-        logger.error("send failed %d ticks in a row, dropping torque: %s", streak, exc, exc_info=True)
-        self.torque_off()  # best-effort; records its own failure into self.error
-        recovered = self._post_failure_voltage()
-        with self._lock:
-            # keep both causes visible: the send failure is the root, a
-            # failed emergency off usually means the whole bus went silent
-            message = f"指令の送信に {streak} 回連続で失敗したのでトルクを切りました: {exc}"
-            if self.error:
-                message += f" ／ 緊急トルクOFFも失敗: {self.error}"
-            if recovered is not None:
-                message += f" ／ 約1.5秒後の電圧: {recovered}（バスが復帰していればノイズ・電圧降下の傍証）"
-            self.error = message
+                if streak == 1:
+                    logger.warning("send failed, holding the last goal and retrying: %s", exc)
+                self.error = (
+                    f"指令の送信に失敗しています（{streak} 回目。サーボは最後の指令を保持、再試行中）: {exc}"
+                )
 
     def _voltage_guard(self):
         """React to a supply that sags below VOLT_MIN_V while running.
@@ -1800,17 +1998,6 @@ class ConsoleState:
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     self.error += f"（さらに緊急トルクOFFも失敗: {exc}）"
-
-    def _post_failure_voltage(self):
-        """A bus that died under load often comes back a second or two later,
-        once the servos have reset. One delayed voltage read is cheap evidence."""
-        time.sleep(1.5)
-        try:
-            if hasattr(self.sink, "current_voltage"):
-                return self.sink.current_voltage()
-        except Exception:  # noqa: BLE001
-            return None
-        return None
 
     def _sample_recording(self):
         """Track the extremes of the joint being recorded (called every tick)."""
@@ -1978,6 +2165,18 @@ def create_app(console: ConsoleState, camera: CameraStream | None, web_dir: Path
             return web.json_response({"error": str(exc)}, status=409)
         return web.json_response({"ok": True, "action": action, "home": load_home_pose()})
 
+    async def api_roll(request):
+        try:
+            data = await request.json()
+        except ValueError:
+            return web.json_response({"error": "JSON を解析できません"}, status=400)
+        try:
+            if data.get("long_way"):
+                console.roll_long_way()
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        return web.json_response({"ok": True, "roll_wrap": console._roll_wrap, "roll_long_way": console._roll_long_way})
+
     async def api_park(request):
         try:
             data = await request.json()
@@ -2101,6 +2300,7 @@ def create_app(console: ConsoleState, camera: CameraStream | None, web_dir: Path
     app.router.add_post("/api/home/measure", api_home_measure)
     app.router.add_post("/api/home", api_home)
     app.router.add_post("/api/park", api_park)
+    app.router.add_post("/api/roll", api_roll)
     app.router.add_post("/api/estop", api_estop)
     app.router.add_post("/api/estop/clear", api_estop_clear)
     app.router.add_get("/api/limits", api_limits_get)
@@ -2122,7 +2322,8 @@ def parse_args(argv=None):
         "--max-relative-target",
         type=float,
         default=2.0,
-        help="the fork's lead cap in normalized units (raised to the console's own cap, 2.0, when smaller). Not a speed "
+        help="the fork's lead cap in normalized units. For the real robot the console replaces it after connecting with "
+        "its own count-based lead per joint (REF_COUNTS_PER_UNIT), so a floor box cannot shrink it. Not a speed "
         "limit: the speed is the console's ramp (--speed)",
     )
     parser.add_argument(
@@ -2157,6 +2358,12 @@ def parse_args(argv=None):
         type=Path,
         default=Path.home() / "robot" / "sim2rl" / "assets" / "robots" / "so102_amazing_hand",
         help="integrated model directory (mount.json) for the pose readout; the kinematics cache is rebuilt with build_pose_fk_cache.py when the model changes",
+    )
+    parser.add_argument(
+        "--allow-no-floor-guard",
+        action="store_true",
+        help="let the torque on although the pose-dependent floor guard has no clearance data (the servos are on "
+        "their full ranges then: nothing keeps the hand out of the floor). Only for a deliberate test",
     )
     parser.add_argument(
         "--allow-outside-range",
@@ -2211,19 +2418,27 @@ def main(argv=None):
             args.arm_port, args.hand_port, max(args.max_relative_target, lead), args.robot_id, args.wrist_layout
         )
         sink.allow_outside_range = args.allow_outside_range
+        allow_no_floor_guard = args.allow_no_floor_guard
         sink.servo_speed_cap = args.servo_speed_cap if args.servo_speed_cap in (None, "auto") else int(args.servo_speed_cap)
         sink.servo_p_gain = parse_p_gain(args.servo_p_gain)
     else:
         sink = hand_teleop_robot_io.NullSink(max_step=args.max_relative_target)
+        allow_no_floor_guard = args.allow_no_floor_guard
 
     limits = Limits(ARM_JOINTS)
     console = ConsoleState(
         sink, limits, args.robot, auto_home=args.auto_home, speed=args.speed, control_hz=args.control_hz
     )
+    console.allow_no_floor_guard = allow_no_floor_guard
     console.connect()
     if args.robot == REAL_ROBOT:
         console.fk, console.fk_error = load_pose_fk(args.model_dir, sink)
         if console.fk is not None:
+            console.floor_guard = FloorGuard(console.fk)
+            if console.floor_guard.active:
+                logger.info("floor guard active: every goal is checked against a %.0f cm clearance", console.floor_guard.margin_m * 100)
+            else:
+                console.fk_error = "FK キャッシュに床クリアランスがありません (床避けは無効): local_tools/robot_console/build_pose_fk_cache.py を再実行してください"
             logger.info("goal speed %.2f/tick = %s deg/s", console.speed, {k: round(v, 1) for k, v in (console.speed_deg_s() or {}).items()})
 
     camera = None

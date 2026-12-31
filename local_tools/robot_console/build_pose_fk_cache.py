@@ -8,7 +8,10 @@ Needs MuJoCo (the fork's venv); run it after the MJCF or mount.json changes:
 The cache holds the five arm joints as the model defines them and, in the wrist-roll body's
 frame, the fingertips with the fingers straight, the convex hull of the hand's mounting plate
 (its meshes and palm boxes) and the hand mount point — everything `pose_fk.PoseFk` needs to
-compute heights without loading MuJoCo. The model files' sha256 go in with them.
+compute heights without loading MuJoCo. Since 2026-12-31 it also holds the point sets behind
+`floor_limits.FloorModel.min_clearance` (the arm's collision meshes per chain body, the hand per
+finger curl, voxel-reduced with the same pad), so the console can guard every goal against the
+floor with numpy alone. The model files' sha256 go in with them.
 """
 
 import hashlib
@@ -100,15 +103,57 @@ def main() -> int:
     hull = np.concatenate(world_pts)
     plate = to_local(hull[ConvexHull(hull).vertices])
 
+    # the floor-clearance point sets of floor_limits.FloorModel, placed in frames PoseFk can move:
+    # the four chain bodies' geoms in their body's frame, everything rigid with the gripper (its
+    # own geoms, the wrist-interface linkage, the hand at each finger curl) in the gripper frame
+    sys.path.insert(0, str(HERE.parent))
+    from floor_limits import FloorModel  # noqa: E402
+
+    floor = FloorModel(robot_dir)
+    data.qpos[:] = model.qpos0
+    mujoco.mj_kinematics(model, data)
+    xmat = data.geom_xmat.reshape(-1, 3, 3)
+    chain_bodies = {joint["body"] for joint in joints}
+    chain_points = {}
+    gripper_points = []
+    xg, rg = data.xpos[gripper], data.xmat.reshape(-1, 3, 3)[gripper]
+    for g in sorted(set(floor._arm_geom.tolist())):
+        pts = floor._arm_verts[floor._arm_geom == g]
+        world = pts @ xmat[g].T + data.geom_xpos[g]
+        body = model.body(int(model.geom_bodyid[g])).name
+        if body in chain_bodies:
+            xb, rb = data.xpos[model.body(body).id], data.xmat.reshape(-1, 3, 3)[model.body(body).id]
+            chain_points.setdefault(body, []).append((world - xb) @ rb)
+        else:  # fixed relative to the gripper: the wrist-interface linkage and the gripper's own geoms
+            gripper_points.append((world - xg) @ rg)
+    gripper_points = np.concatenate(gripper_points) if gripper_points else np.zeros((0, 3))
+    xi = data.xpos[floor.wrist_body]
+    ri = data.xmat.reshape(-1, 3, 3)[floor.wrist_body]
+    hand_per_curl = [(pts @ ri.T + xi - xg) @ rg for pts in floor._hand_points]
+    tips_per_curl = [(tips @ ri.T + xi - xg) @ rg for tips in floor._hand_tips]
+    clearance = {
+        "pad_r": float(floor.pad_r),
+        "chain_points": {body: np.concatenate(pts).round(6).tolist() for body, pts in chain_points.items()},
+        "gripper_points": gripper_points.round(6).tolist(),
+        "hand_per_curl": [pts.round(6).tolist() for pts in hand_per_curl],
+        "tips_per_curl": [pts.round(6).tolist() for pts in tips_per_curl],
+    }
+
     cache = {
-        "schema": "robot_console/pose_fk/v1",
+        "schema": "robot_console/pose_fk/v2",
         "joints": joints,
         "points": {"frame_body": "gripper", "hand_body": frame_body, "tips": tips.tolist(), "plate": plate.tolist(), "hand_mount": hand_mount.tolist()},
+        "clearance": clearance,
         "source": {mount["model"]: sha256(model_path), "mount.json": sha256(robot_dir / "mount.json")},
         "note": "points are in the wrist-roll body (gripper) frame; fingers straight for the tips; the plate is the convex hull of the hand's mounting plate",
     }
     OUTPUT.write_text(json.dumps(cache, indent=1) + "\n", encoding="utf-8")
-    print(f"wrote {OUTPUT}: {len(joints)} joints, {len(tips)} tips, {len(plate)} hull points, {len(hand_mount)} mount point")
+    n_chain = sum(len(p) for p in clearance["chain_points"].values())
+    print(
+        f"wrote {OUTPUT}: {len(joints)} joints, {len(tips)} tips, {len(plate)} hull points, {len(hand_mount)} mount point; "
+        f"clearance: {n_chain} chain points, {len(gripper_points)} gripper-frame points, "
+        f"{[len(p) for p in clearance['hand_per_curl']]} hand points per curl, pad {floor.pad_r * 1000:.1f} mm"
+    )
     return 0
 
 

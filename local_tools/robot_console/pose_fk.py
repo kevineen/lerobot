@@ -59,6 +59,8 @@ class PoseFk:
     def __init__(self, cache: dict, units):
         self.joints = cache["joints"]
         self.units = units
+        self._clearance_cache = cache.get("clearance")  # None in a v1 cache: no floor clearance
+        self._sets = None  # the clearance point sets as arrays, built on first use
         self.tips = np.asarray(cache["points"]["tips"], dtype=float)
         self.plate = np.asarray(cache["points"]["plate"], dtype=float)
         self.hand_mount = np.asarray(cache["points"]["hand_mount"], dtype=float)
@@ -109,3 +111,51 @@ class PoseFk:
             "hand_mount_cm": float((self.hand_mount @ rot.T + pos)[2]) * 100.0,
             "model_deg": {joint["name"]: float(((d + 180.0) % 360.0) - 180.0) for joint, d in zip(self.joints, model_deg)},
         }
+
+    def has_clearance(self) -> bool:
+        return bool(self._clearance_cache)
+
+    def _clearance_sets(self):
+        """The cached point sets as arrays (built once; ~6k points, a fraction of a millisecond)."""
+        if self._sets is None:
+            c = self._clearance_cache
+            bodies = [joint["body"] for joint in self.joints]
+            self._sets = (
+                [(bodies.index(body), np.asarray(points, dtype=float)) for body, points in c["chain_points"].items()],
+                np.asarray(c["gripper_points"], dtype=float) if c["gripper_points"] else None,
+                [np.asarray(points, dtype=float) for points in c["hand_per_curl"]],
+                [np.asarray(points, dtype=float) for points in c["tips_per_curl"]],
+            )
+        return self._sets
+
+    def clearance(self, raw_counts) -> float:
+        """Guaranteed lowest point of the arm and hand above the model floor [m] at the pose, over
+        every finger curl — the number `floor_limits.py` shrinks the ranges for, computed from the
+        same voxel-reduced point sets (`clearance` in the cache) with numpy alone. NaN without them."""
+        arm, hand = self.clearance_parts(raw_counts)
+        return min(arm, hand)
+
+    def clearance_parts(self, raw_counts) -> tuple:
+        """`(arm, hand)`: the lowest point of the arm's links, and of the hand (gripper frame,
+        hand and fingertips over every curl, mounting plate), above the model floor [m]. The arm's
+        number is the shoulder housing most of the time (≈ 8 cm however the arm is posed), so the
+        hand's own height is what tells the user how close the hand is. (NaN, NaN) without the cache."""
+        c = self._clearance_cache
+        if not c:
+            return float("nan"), float("nan")
+        chain, gripper, hand, tips = self._clearance_sets()
+        mats = self.frames(raw_counts)
+        arm = float("inf")
+        for index, points in chain:
+            frame = mats[index]
+            arm = min(arm, float((points @ frame[2, :3] + frame[2, 3]).min()))  # world z of every point
+        frame = mats[[joint["body"] for joint in self.joints].index(self.wrist_body)]
+        zrow, zoff = frame[2, :3], frame[2, 3]
+        hand_lowest = float("inf")
+        for points in [gripper, *hand, *tips]:
+            if points is not None and len(points):
+                hand_lowest = min(hand_lowest, float((points @ zrow + zoff).min()))
+        hand_lowest = min(hand_lowest, float(self.hand_mount @ zrow + zoff))
+        pad = float(c["pad_r"])
+        return arm - pad, hand_lowest - pad
+

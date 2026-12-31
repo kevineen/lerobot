@@ -1,12 +1,12 @@
 {
   "comment": "Park pose for the robot console (raw counts in the servos' homed frame): the folded pose the arm returns to before the torque goes off. Re-save after recalibration.",
-  "source": "ユーザーの指定 (2026-12-30 chat): トルクを落とすための安定姿勢 (折りたたみ位置) 1991,3297,763,902,81",
-  "recorded": "2026-12-30T19:47:04",
-  "shoulder_pan": 1991,
-  "shoulder_lift": 3297,
-  "elbow_flex": 763,
+  "source": "local_tools/robot_console (折りたたみ位置に保存)",
+  "recorded": "2026-12-31T00:24:11",
+  "shoulder_pan": 1995,
+  "shoulder_lift": 3296,
+  "elbow_flex": 767,
   "wrist_flex": 902,
-  "wrist_roll": 81,
+  "wrist_roll": 79,
   "homing_offsets": {
     "shoulder_pan": 1277,
     "shoulder_lift": 1456,

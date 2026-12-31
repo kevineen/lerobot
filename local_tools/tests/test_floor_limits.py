@@ -14,6 +14,7 @@ sys.path.insert(0, LOCAL_TOOLS)
 
 from floor_limits import (  # noqa: E402
     SHRINK_JOINTS,
+    apply_caps,
     check_seed_frame,
     frame_shifts,
     grow_box,
@@ -105,6 +106,32 @@ class FrameTest(unittest.TestCase):
             ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex"],
         )
         self.assertEqual(check_seed_frame({"shoulder_lift": 2408}, CALIBRATION_2026_12_30), [])  # says nothing about its frame
+
+
+class CapsTest(unittest.TestCase):
+    """--cap trades reach on one side of a joint for a lower edge elsewhere, so the box grown from
+    the home can still contain the arm's resting pose (the 2026-12-30 22:22 box shut the hanging
+    wrist out: torque ON from the folded pose needed a two-joint placement by hand)."""
+
+    PHYSICAL = {
+        "shoulder_lift": (797, 3297),
+        "elbow_flex": (754, 3339),
+        "wrist_flex": (894, 3200),
+    }
+
+    def test_no_caps_leaves_the_calibrated_range(self):
+        self.assertEqual(apply_caps(self.PHYSICAL, []), {j: (float(lo), float(hi)) for j, (lo, hi) in self.PHYSICAL.items()})
+
+    def test_a_cap_narrows_one_joint_and_is_clipped_to_the_calibration(self):
+        capped = apply_caps(self.PHYSICAL, ["elbow_flex:754..1900", "wrist_flex:894..9999", "shoulder_lift:2400..3297"])
+        self.assertEqual(capped["elbow_flex"], (754.0, 1900.0))
+        self.assertEqual(capped["wrist_flex"], (894.0, 3200.0))  # cannot widen the search
+        self.assertEqual(capped["shoulder_lift"], (2400.0, 3297.0))
+
+    def test_a_malformed_or_impossible_cap_is_refused(self):
+        for bad in ("elbow_flex=754..1900", "elbow_flex:1900..754", "elbow_flex:754", "wrist_pan:0..100", "elbow_flex:3400..3500"):
+            with self.assertRaises(ValueError, msg=bad):
+                apply_caps(self.PHYSICAL, [bad])
 
 
 class StubModel:
