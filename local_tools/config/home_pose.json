@@ -6,13 +6,13 @@
   "shoulder_lift": 2589,
   "elbow_flex": 1545,
   "wrist_flex": 1793,
-  "wrist_roll": 82,
+  "wrist_roll": 1009,
   "homing_offsets": {
     "shoulder_pan": 1277,
     "shoulder_lift": 1456,
     "elbow_flex": -711,
     "wrist_flex": 961,
-    "wrist_roll": 971
+    "wrist_roll": 44
   },
   "measured": {
     "part": "wrist",
@@ -23,9 +23,14 @@
       "shoulder_lift": 2578,
       "elbow_flex": 1529,
       "wrist_flex": 1798,
-      "wrist_roll": 81
+      "wrist_roll": 1008
     },
     "fk_cm": 21.7919868757315,
     "note": "定規で測った机からの高さ [cm]。floor_limits.py --apply が FK との照合に使う"
+  },
+  "roll_zero_shift": {
+    "date": "2027-01-01T12:54:01",
+    "shift": 927,
+    "note": "local_tools/roll_zero.py: the roll's raw counts moved by shift (mod 4096)"
   }
 }

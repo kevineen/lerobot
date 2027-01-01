@@ -1,0 +1,49 @@
+{
+  "comment": "Per-joint soft range limits in lerobot normalized units (-100..100). raw_min/raw_max are the servo raw counts observed when the end was captured (torque OFF, joint moved by hand). Edited from the robot console (:8791).",
+  "updated": "2027-01-01T12:54:01",
+  "limits": {
+    "shoulder_pan": {
+      "min": -100.0,
+      "max": 100.0,
+      "raw_min": null,
+      "raw_max": null,
+      "min_captured": true,
+      "max_captured": true
+    },
+    "shoulder_lift": {
+      "min": -100.0,
+      "max": 100.0,
+      "raw_min": null,
+      "raw_max": null,
+      "min_captured": true,
+      "max_captured": true
+    },
+    "elbow_flex": {
+      "min": -100.0,
+      "max": 100.0,
+      "raw_min": null,
+      "raw_max": null,
+      "min_captured": true,
+      "max_captured": true
+    },
+    "wrist_flex": {
+      "min": -100.0,
+      "max": 100.0,
+      "raw_min": null,
+      "raw_max": null,
+      "min_captured": true,
+      "max_captured": true
+    },
+    "wrist_roll": {
+      "min": -90.62,
+      "max": 90.67,
+      "raw_min": 192,
+      "raw_max": 3904
+    }
+  },
+  "roll_zero_shift": {
+    "date": "2027-01-01T12:54:01",
+    "shift": 927,
+    "note": "local_tools/roll_zero.py"
+  }
+}

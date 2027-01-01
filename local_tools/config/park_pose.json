@@ -6,12 +6,17 @@
   "shoulder_lift": 3296,
   "elbow_flex": 767,
   "wrist_flex": 902,
-  "wrist_roll": 79,
+  "wrist_roll": 1006,
   "homing_offsets": {
     "shoulder_pan": 1277,
     "shoulder_lift": 1456,
     "elbow_flex": -711,
     "wrist_flex": 961,
-    "wrist_roll": 971
+    "wrist_roll": 44
+  },
+  "roll_zero_shift": {
+    "date": "2027-01-01T12:54:01",
+    "shift": 927,
+    "note": "local_tools/roll_zero.py: the roll's raw counts moved by shift (mod 4096)"
   }
 }
