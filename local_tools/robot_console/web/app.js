@@ -206,6 +206,10 @@ function render(s) {
   setChip($("chipConn"), "接続", s.connected);
   setChip($("chipTorque"), "トルク", s.torque);
   $("chipEstop").hidden = !s.estop;
+  // the control thread stopped ticking while the torque is on: nothing is sent and no guard runs
+  const loopDead = !!s.torque && s.loop_dead_s !== null && s.loop_dead_s !== undefined;
+  $("chipLoop").hidden = !loopDead;
+  if (loopDead) $("chipLoop").textContent = "制御ループ停止 " + Number(s.loop_dead_s).toFixed(0) + " 秒 → すぐにトルク OFF (腕を支えて)";
   setChip($("chipCam"), "カメラ", s.camera);
 
   const errbar = $("errbar");
@@ -507,6 +511,7 @@ function floorText(s) {
   const cm = (v) => (v === null || v === undefined || Number.isNaN(Number(v)) ? "–" : Number(v).toFixed(1));
   const low = Number(c) < Number(s.floor_margin_cm);
   return " ・ 床ガード: 腕の最低 " + cm(s.floor_arm_cm) + " cm ・ 手の最低 " + cm(s.floor_hand_cm) + " cm (余裕 " + margin + " cm)" +
+    (s.floor_hand_any_roll ? " ・ 手は roll 軸まわりのどの向きでも最低の場所で見ています (取付の向きが未確認)" : "") +
     (s.floor_hold ? " ■ 低くなる目標を止めています" : low ? " ▲ 余裕より低い (上へは動けます)" : "");
 }
 

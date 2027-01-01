@@ -1616,5 +1616,141 @@ class HandPortLockTestCase(unittest.TestCase):
         self.assertEqual(sink.writes, [curls])
 
 
+class LoopingSink(FakeSink):
+    """Present reads and sends wait for a lock the torque-off holds for a while — the real sink on
+    its bus while `torque_off` switches the servos (2027-01-01 09:57 UTC)."""
+
+    def __init__(self, off_seconds=0.12):
+        super().__init__([0.0])
+        self.lock = threading.Lock()
+        self.off_seconds = off_seconds
+        self.sent = 0
+
+    def current_present(self):
+        with self.lock:
+            time.sleep(0.003)
+        return self.current_joints(), None
+
+    def send_arm(self, targets):
+        with self.lock:
+            self.sent += 1
+        return dict(targets)
+
+    def torque_off(self):
+        with self.lock:
+            time.sleep(self.off_seconds)
+
+
+class ControlLoopSurvivalTestCase(unittest.TestCase):
+    """The control thread must outlive a torque OFF that lands mid-tick and a tick that raises, and
+    torque ON must be refused while the loop is down. 2027-01-01 09:57 UTC: the thread died at the
+    torque OFF (`_watch_stall` on `wanted` None), the next torque ON went through, and nothing moved
+    or was guarded (`console_ticks_20270101_095838.csv` is a header only; 20 of 20 in emulation)."""
+
+    def make(self, sink):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(server, "LOG_DIR", Path(tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        limits = Limits(ARM_JOINTS, path=Path(tmp.name) / "joint_limits.json")
+        console = server.ConsoleState(sink, limits, "none")
+        console.connected = True
+        self.addCleanup(console._close_tick_log)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(
+            target=server.control_loop, args=(console, self.stop, 30.0), name="control", daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.stop.set)
+        return console
+
+    def count_rows(self, console):
+        """The tick log is buffered: count the lines the control thread writes."""
+        rows = []
+        original = console._log_tick
+
+        def counted(sent_arm, present=None):
+            rows.append(dict(sent_arm))
+            return original(sent_arm, present)
+
+        console._log_tick = counted
+        return rows
+
+    def wait_until(self, condition, seconds=3.0):
+        deadline = time.time() + seconds
+        while time.time() < deadline and not condition():
+            time.sleep(0.01)
+        self.assertTrue(condition(), "the control thread did not get there in time")
+
+    def test_torque_off_by_button_keeps_the_control_thread_alive(self):
+        sink = LoopingSink()
+        console = self.make(sink)
+        console.torque_on()
+        rows = self.count_rows(console)
+        self.wait_until(lambda: len(rows) >= 5)
+        console.torque_off()  # the freeze lands while a tick waits for the sink's lock
+        time.sleep(0.2)
+        self.assertTrue(self.thread.is_alive())
+        self.assertIsNone(console.loop_dead_for())
+        self.assertNotIn("制御ループでエラー", console.error or "")
+        written = len(rows)
+        console.torque_on()
+        self.wait_until(lambda: len(rows) >= written + 5)
+        self.assertTrue(self.thread.is_alive())
+        self.assertTrue(rows[-1], "after the second torque ON the goals flow again")
+
+    def test_a_tick_that_raises_does_not_end_the_loop(self):
+        sink = LoopingSink()
+        console = self.make(sink)
+        console.torque_on()
+        rows = self.count_rows(console)
+        self.wait_until(lambda: len(rows) >= 3)
+        sink.current_voltage = lambda: None  # the voltage guard is outside the try: None.values() raises
+        self.wait_until(lambda: (console.error or "").startswith("制御ループでエラーが発生しました"))
+        self.assertTrue(self.thread.is_alive())
+        self.assertIsNone(console.wanted)  # the goals were dropped: nothing moves by itself
+        sink.current_voltage = lambda: {joint: 12.0 for joint in ARM_JOINTS}
+        written = len(rows)
+        self.wait_until(lambda: len(rows) >= written + 5)  # and the hold ticks go on
+        self.assertIsNone(console.loop_dead_for())
+        self.assertTrue(self.thread.is_alive())
+
+    def test_torque_on_is_refused_while_the_loop_is_down(self):
+        sink = LoopingSink()
+        console = self.make(sink)
+        console.torque_on()
+        self.stop.set()
+        self.thread.join(2.0)
+        time.sleep(server.ConsoleState.LOOP_DEAD_S + 0.2)
+        dead_for = console.snapshot(camera_available=False)["loop_dead_s"]
+        self.assertGreater(dead_for, server.ConsoleState.LOOP_DEAD_S)
+        console.torque_off()
+        with self.assertRaises(server.TorqueRefused) as caught:
+            console.torque_on()
+        self.assertIn("制御ループが止まっています", str(caught.exception))
+        self.assertFalse(console.torque)
+
+    def test_a_console_whose_loop_never_ran_is_not_refused(self):
+        """The tests and the dry scripts drive `tick()` themselves."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        limits = Limits(ARM_JOINTS, path=Path(tmp.name) / "joint_limits.json")
+        console = server.ConsoleState(FakeSink([0.0]), limits, "none")
+        console.connected = True
+        self.addCleanup(console._close_tick_log)
+        self.assertIsNone(console.loop_dead_for())
+        console.torque_on()
+        self.assertTrue(console.torque)
+
+    def test_the_stall_watcher_tolerates_a_freeze(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        limits = Limits(ARM_JOINTS, path=Path(tmp.name) / "joint_limits.json")
+        console = server.ConsoleState(FakeSink([0.0]), limits, "none")
+        console.wanted, console.targets = None, None
+        console._watch_stall({joint: 0.0 for joint in ARM_JOINTS})  # must not raise
+
+
 if __name__ == "__main__":
     unittest.main()

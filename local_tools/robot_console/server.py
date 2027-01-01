@@ -901,6 +901,11 @@ class ConsoleState:
         self._temp_jumps = {}  # joint -> consecutive readings that jumped by more than TEMP_JUMP_C
         self._tick_log = None  # open CSV file while the torque is on
         self.tick_log_path = None
+        #: the control loop's heartbeat (`control_loop` stamps it every tick): torque ON is refused
+        #: while the loop is down — nothing would be sent and none of the guards would run
+        self.loop_started = False
+        self.last_tick_monotonic = None
+        self._tick_crash_streak = 0  # consecutive ticks that raised
         self._ruler_cache = None  # today's ruler measurements (see _ruler_entries)
         #: how far a goal may move per tick toward the wanted value (normalized units)
         self.speed = self.DEFAULT_SPEED if speed is None else float(speed)
@@ -1104,6 +1109,13 @@ class ConsoleState:
                 raise RuntimeError("ロボット未接続です")
             if self.estop:
                 raise RuntimeError("ESTOP 中です。先に解除してください")
+            dead_for = self.loop_dead_for()
+            if dead_for is not None:
+                raise TorqueRefused(
+                    f"制御ループが止まっています (最後の制御周期から {dead_for:.1f} 秒)。"
+                    "トルク ON を拒否しました。このまま入れても何も動かず、電圧・温度の監視も働きません — "
+                    "コンソールを再起動してください"
+                )
             # the servos are on their full ranges: without the pose check nothing keeps the hand
             # out of the floor (2026-12-31, the box replaced by this guard)
             if getattr(getattr(self.sink, "robot", None), "bus", None) is not None and not self.allow_no_floor_guard:
@@ -1159,6 +1171,40 @@ class ConsoleState:
             self._last_volt_check = 0.0  # check the voltage soon after enabling
             self._last_temp_check = 0.0
             self._open_tick_log()
+
+    def loop_dead_for(self):
+        """Seconds since the control loop's last tick once that is longer than `LOOP_DEAD_S`, else
+        None: None while the loop runs, and None when it never ran (the tests and dry scripts drive
+        `tick()` themselves)."""
+        if not self.loop_started or self.last_tick_monotonic is None:
+            return None
+        dead_for = time.monotonic() - self.last_tick_monotonic
+        return dead_for if dead_for > self.LOOP_DEAD_S else None
+
+    def tick_crashed(self, exc):
+        """A tick raised: the loop goes on (the guards keep running), the goals are dropped so
+        nothing moves by itself, and the user is told. 2027-01-01 09:57 UTC: a torque OFF that
+        landed mid-tick left `wanted` None, `_watch_stall` died on it and the control thread was
+        gone; the next torque ON went through and nothing moved or was guarded
+        (`console_ticks_20270101_095838.csv`: a header only)."""
+        with self._lock:
+            self._tick_crash_streak += 1
+            streak = self._tick_crash_streak
+            frozen = self.wanted is not None
+            if frozen:
+                self._freeze()
+            if streak == 1 or streak % 300 == 0:
+                logger.error(
+                    "control tick crashed (%d in a row): the goals are %s",
+                    streak,
+                    "dropped" if frozen else "already off",
+                    exc_info=True,
+                )
+            self.error = (
+                f"制御ループでエラーが発生しました ({streak} 回連続): {exc} — "
+                + ("目標を解除しました。サーボは最後の指令を保持しています。" if frozen else "")
+                + "「ホームへ移動」やスライダーで再開できます。繰り返す場合はコンソールを再起動してください"
+            )
 
     def home_targets(self):
         """The stored home pose in normalized units, clamped by the soft limits."""
@@ -1280,6 +1326,8 @@ class ConsoleState:
     def _watch_stall(self, present):
         """A joint whose goal has sat at the lead cap without the joint moving is held where it is:
         the servo would otherwise keep pushing (and heating up) until somebody notices."""
+        if not self.wanted or not self.targets:  # frozen or torque off since this tick began
+            return
         for joint in ARM_JOINTS:
             lead = max(self._lead_cap(joint), self._speed_units(joint))
             want, goal, here = self.wanted.get(joint), self.targets.get(joint), present.get(joint)
@@ -1625,6 +1673,8 @@ class ConsoleState:
                 "floor_hand_cm": None if not self.present_clearance_parts else self.present_clearance_parts[1],
                 "floor_margin_cm": self.floor_guard.margin_m * 100.0 if self.floor_guard else None,
                 "floor_guard": bool(self.floor_guard and self.floor_guard.active),
+                "floor_hand_any_roll": bool(self.floor_guard and self.floor_guard.hand_any_roll),
+                "loop_dead_s": self.loop_dead_for(),
                 "floor_hold": self.floor_hold,
                 "roll_long_way": self._roll_long_way,
                 "stages_pending": [list(stage) for stage in self._stage_queue],
@@ -1661,6 +1711,8 @@ class ConsoleState:
     #: until the bus returns is bounded by the last goal, and nothing resumes by itself when it
     #: does (F-20261230-02: 5.5 s of silence while the arm was moving, then it kept moving)
     SEND_OUTAGE_TICKS = 10
+    #: the control loop (30 Hz) is down once its last tick is this old
+    LOOP_DEAD_S = 1.0
 
     def _open_tick_log(self):
         """Start the CSV of every tick while the torque is on (present raw, goal normalized)."""
@@ -1876,7 +1928,13 @@ class ConsoleState:
             self._send_failed(exc)
             return
         with self._lock:
+            if self.wanted is None:
+                # a torque OFF or a freeze landed while this tick was sending: nothing to watch or
+                # to advance (2027-01-01 09:57 UTC: this is what killed the control thread)
+                self._log_tick({}, present_raw)
+                return
             self._send_fail_streak = 0
+            self._tick_crash_streak = 0
             if self.error and self.error.startswith("指令の送信に失敗しています"):
                 self.error = None  # the streak is over
             if self._roll_wrap:
@@ -2161,10 +2219,18 @@ def load_pose_fk(model_dir: Path, sink):
 
 
 def control_loop(console: ConsoleState, stop: threading.Event, hz: float):
+    """The control thread. A tick that raises must not end it: with the thread gone the page still
+    switches the torque on, and then nothing is sent and no guard runs (2027-01-01 09:57 UTC,
+    `ConsoleState.tick_crashed`). The heartbeat it stamps lets `torque_on` refuse while it is down."""
     period = 1.0 / hz
     next_t = time.perf_counter()
     while not stop.is_set():
-        console.tick()
+        console.last_tick_monotonic = time.monotonic()
+        console.loop_started = True
+        try:
+            console.tick()
+        except Exception as exc:  # noqa: BLE001
+            console.tick_crashed(exc)
         next_t += period
         delay = next_t - time.perf_counter()
         if delay > 0:
@@ -2559,7 +2625,13 @@ def main(argv=None):
         if console.fk is not None:
             console.floor_guard = FloorGuard(console.fk)
             if console.floor_guard.active:
-                logger.info("floor guard active: every goal is checked against a %.0f cm clearance", console.floor_guard.margin_m * 100)
+                logger.info(
+                    "floor guard active: every goal is checked against a %.0f cm clearance%s",
+                    console.floor_guard.margin_m * 100,
+                    ", the hand at its lowest for any turn about the roll axis (its mount is not verified)"
+                    if console.floor_guard.hand_any_roll
+                    else "",
+                )
             else:
                 console.fk_error = "FK キャッシュに床クリアランスがありません (床避けは無効): local_tools/robot_console/build_pose_fk_cache.py を再実行してください"
             logger.info("goal speed %.2f/tick = %s deg/s", console.speed, {k: round(v, 1) for k, v in (console.speed_deg_s() or {}).items()})

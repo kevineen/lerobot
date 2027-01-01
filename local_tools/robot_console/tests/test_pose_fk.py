@@ -129,6 +129,70 @@ class PoseFkTest(unittest.TestCase):
         self.assertGreater(hand_home, 0.20)  # 22.8 cm
         self.assertLess(hand_corner, 0.07)  # 5.6 cm
 
+    def test_hand_any_roll_is_the_lowest_point_of_every_turn_about_the_roll_axis(self):
+        """`hand_any_roll`: the hand's lowest point over any turn about the roll axis (its mount
+        is not verified, 2027-01-01) — at or below the modelled one, equal to a brute-force
+        minimum over 72 turns, and the modelled one where the axis is vertical (the limp pose)."""
+        home = [1991, 2589, 1545, 1793, 82]
+        limp = [1991, 3297, 767, 902, 80]
+        for raw in (home, limp):
+            arm, hand = self.fk.clearance_parts(raw)
+            arm_any, hand_any = self.fk.clearance_parts(raw, hand_any_roll=True)
+            self.assertAlmostEqual(arm, arm_any, places=9)  # the arm's links do not turn with the hand
+            self.assertLessEqual(hand_any, hand + 1e-9)
+        hand_home = self.fk.clearance_parts(home)[1]
+        hand_any = self.fk.clearance_parts(home, hand_any_roll=True)[1]
+        self.assertLess(hand_any, hand_home - 0.05)  # 15.1 cm against 22.4 cm: a thumb hanging down
+        limp_any = self.fk.clearance_parts(limp, hand_any_roll=True)[1]
+        self.assertAlmostEqual(limp_any, self.fk.clearance_parts(limp)[1], delta=0.02)
+        # the quarter turns are poses of their own: each is at or above the any-turn number
+        for turn in (1024, 2048, 3072):
+            self.assertLessEqual(hand_any, self.fk.clearance_parts(home[:4] + [home[4] + turn])[1] + 1e-9)
+        # brute force: the hand's points turned about the roll axis (rotations about one axis commute
+        # with the joint's own, so the turn can be taken in the roll body's frame)
+        mats = self.fk.frames(home)
+        wrist = [joint["body"] for joint in self.fk.joints].index(self.fk.wrist_body)
+        roll = self.fk.joints[wrist]
+        frame = mats[wrist]
+        axis, origin = np.asarray(roll["jnt_axis"], float), np.asarray(roll["jnt_pos"], float)
+        chain, gripper, hand_sets, tips = self.fk._clearance_sets()
+        sets = [self.fk.hand_mount[None]]
+        sets += [p for p in [gripper, *hand_sets, *tips] if p is not None and len(p)]
+
+        def lowest_when_turned(k, points):
+            turned = (points - origin) @ rot_axis(axis, 2 * np.pi * k / 72).T + origin
+            return float((turned @ frame[:3, :3].T + frame[:3, 3])[:, 2].min())
+
+        lowest = min(lowest_when_turned(k, p) for k in range(72) for p in sets)
+        closed = self.fk._hand_lowest_any_roll(frame, mats, sets)
+        self.assertLessEqual(closed, lowest + 1e-12)
+        self.assertGreater(closed, lowest - 0.003)  # 5 deg of sampling miss at most this much
+
+    def test_the_guard_asks_a_real_fk_for_any_turn_and_a_double_for_the_modelled_orientation(self):
+        from floor_guard import FloorGuard
+
+        guard = FloorGuard(self.fk)
+        self.assertTrue(guard.hand_any_roll)
+        home = [1991, 2589, 1545, 1793, 82]
+        arm_any, hand_any = self.fk.clearance_parts(home, hand_any_roll=True)
+        self.assertAlmostEqual(guard.clearance_cm(home), min(arm_any, hand_any) * 100.0, places=6)
+        self.assertEqual(guard.parts_cm(home), (arm_any * 100.0, hand_any * 100.0))
+        modelled = FloorGuard(self.fk, hand_any_roll=False)
+        self.assertEqual(modelled.parts_cm(home), tuple(v * 100.0 for v in self.fk.clearance_parts(home)))
+        # the hand's number drops; the clearance itself is the arm's 8 cm either way
+        self.assertLess(guard.parts_cm(home)[1], modelled.parts_cm(home)[1])
+
+        class Double:
+            def has_clearance(self):
+                return True
+
+            def clearance(self, raw_counts):
+                return 0.08
+
+        double = FloorGuard(Double())
+        self.assertFalse(double.hand_any_roll)
+        self.assertEqual(double.clearance_cm([0, 0, 0, 0, 0]), 8.0)
+
     def test_a_changed_model_is_refused(self):
         """The cache carries the model files' digests: a model that changed since must not be used silently."""
         import shutil

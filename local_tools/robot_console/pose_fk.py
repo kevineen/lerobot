@@ -83,6 +83,10 @@ class PoseFk:
         units = ArmUnits.from_mount(mount, homing_offsets=homing_offsets, limits=limits)
         return cls(cache, units)
 
+    #: `clearance` / `clearance_parts` take `hand_any_roll` (see there); test doubles without it
+    #: are driven with the modelled orientation
+    supports_any_roll = True
+
     def frames(self, raw_counts) -> list:
         """World transform (4x4) of each arm body, in chain order, for the five raw counts."""
         rad = self.units.counts_to_model(np.asarray(raw_counts, dtype=float))
@@ -128,18 +132,27 @@ class PoseFk:
             )
         return self._sets
 
-    def clearance(self, raw_counts) -> float:
+    def clearance(self, raw_counts, hand_any_roll: bool = False) -> float:
         """Guaranteed lowest point of the arm and hand above the model floor [m] at the pose, over
         every finger curl — the number `floor_limits.py` shrinks the ranges for, computed from the
-        same voxel-reduced point sets (`clearance` in the cache) with numpy alone. NaN without them."""
-        arm, hand = self.clearance_parts(raw_counts)
+        same voxel-reduced point sets (`clearance` in the cache) with numpy alone. NaN without them.
+        `hand_any_roll` as in `clearance_parts`."""
+        arm, hand = self.clearance_parts(raw_counts, hand_any_roll)
         return min(arm, hand)
 
-    def clearance_parts(self, raw_counts) -> tuple:
+    def clearance_parts(self, raw_counts, hand_any_roll: bool = False) -> tuple:
         """`(arm, hand)`: the lowest point of the arm's links, and of the hand (gripper frame,
         hand and fingertips over every curl, mounting plate), above the model floor [m]. The arm's
         number is the shoulder housing most of the time (≈ 8 cm however the arm is posed), so the
-        hand's own height is what tells the user how close the hand is. (NaN, NaN) without the cache."""
+        hand's own height is what tells the user how close the hand is. (NaN, NaN) without the cache.
+
+        With `hand_any_roll` the hand's number is the lowest every hand point can reach for *any*
+        turn of the hand about the wrist-roll axis (closed form: the lowest point of the circle a
+        point traces), the arm joints as they are: how the hand sits on that axis is only as good
+        as its mount. On 2027-01-01 the real hand sat 90 deg off its modelled orientation and
+        changed again between sessions while the roll's raw counts said the same thing; with the
+        modelled orientation only, the guard was 4 cm optimistic at the home pose and up to 11 cm
+        elsewhere (a thumb hanging down)."""
         c = self._clearance_cache
         if not c:
             return float("nan"), float("nan")
@@ -150,12 +163,35 @@ class PoseFk:
             frame = mats[index]
             arm = min(arm, float((points @ frame[2, :3] + frame[2, 3]).min()))  # world z of every point
         frame = mats[[joint["body"] for joint in self.joints].index(self.wrist_body)]
-        zrow, zoff = frame[2, :3], frame[2, 3]
-        hand_lowest = float("inf")
-        for points in [gripper, *hand, *tips]:
-            if points is not None and len(points):
-                hand_lowest = min(hand_lowest, float((points @ zrow + zoff).min()))
-        hand_lowest = min(hand_lowest, float(self.hand_mount @ zrow + zoff))
+        sets = [self.hand_mount[None]] + [p for p in [gripper, *hand, *tips] if p is not None and len(p)]
+        if hand_any_roll:
+            hand_lowest = self._hand_lowest_any_roll(frame, mats, sets)
+        else:
+            zrow, zoff = frame[2, :3], frame[2, 3]
+            hand_lowest = min(float((points @ zrow + zoff).min()) for points in sets)
         pad = float(c["pad_r"])
         return arm - pad, hand_lowest - pad
 
+    def _hand_lowest_any_roll(self, frame, mats, sets) -> float:
+        """`clearance_parts(hand_any_roll=True)`: a point `x` at distance `a` along the roll axis
+        and `r` off it, with the axis direction `u`, reaches z = origin_z + a u_z - r sqrt(1 - u_z^2)
+        at the bottom of its circle; the minimum over the hand's points."""
+        wrist = [joint["body"] for joint in self.joints].index(self.wrist_body)
+        roll = self.joints[wrist]
+        # the roll body's frame before its hinge: parent @ body offset (jnt_pos / jnt_axis are in it)
+        base = transform(quat_to_mat(roll["body_quat"]), roll["body_pos"])
+        if wrist:
+            base = mats[wrist - 1] @ base
+        axis = base[:3, :3] @ np.asarray(roll["jnt_axis"], dtype=float)
+        axis = axis / np.linalg.norm(axis)
+        origin = base[:3, 3] + base[:3, :3] @ np.asarray(roll["jnt_pos"], dtype=float)
+        # how much of world z one turn about the axis covers
+        span = math.sqrt(max(0.0, 1.0 - axis[2] * axis[2]))
+        lowest = float("inf")
+        for points in sets:
+            world = points @ frame[:3, :3].T + frame[:3, 3]
+            rel = world - origin
+            along = rel @ axis
+            radius = np.linalg.norm(rel - np.outer(along, axis), axis=1)
+            lowest = min(lowest, float((origin[2] + along * axis[2] - radius * span).min()))
+        return lowest

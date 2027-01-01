@@ -31,6 +31,12 @@ DEFAULT_MARGIN_M = 0.05
 #: how much lower than where the arm already is a goal may lie while the arm is under the margin
 #: (the present pose jitters by a few counts): a level move, not a descent
 LEVEL_TOL_CM = 0.1
+#: every clearance is the lowest the hand can reach for *any* turn of the hand about the
+#: wrist-roll axis, not just its modelled orientation. How the hand sits on that axis is only as
+#: good as its mount: on 2027-01-01 the real hand sat 90 deg off its modelled orientation, and
+#: changed again between sessions with the roll's raw counts unchanged. Until the mount is
+#: verified the guard must not rely on it (pose_fk.PoseFk.clearance_parts). False = modelled only.
+HAND_ANY_ROLL = True
 
 
 def goal_raw(calibration, targets: dict, present_raw: dict | None = None) -> list:
@@ -58,16 +64,23 @@ class FloorGuard:
     from the reference — the caller passes the higher of the present pose and the last goal sent."""
     LEVEL_TOL_CM = LEVEL_TOL_CM
 
-    def __init__(self, fk, margin_m: float = DEFAULT_MARGIN_M):
+    def __init__(self, fk, margin_m: float = DEFAULT_MARGIN_M, hand_any_roll: bool = HAND_ANY_ROLL):
         self.fk = fk
         self.margin_m = float(margin_m)
+        #: whether the hand's number is its lowest over every turn about the roll axis; an FK that
+        #: cannot do it (test doubles) is asked for the modelled orientation only
+        self.hand_any_roll = bool(hand_any_roll) and getattr(fk, "supports_any_roll", False)
 
     @property
     def active(self) -> bool:
         return self.fk is not None and getattr(self.fk, "has_clearance", lambda: False)()
 
     def clearance_m(self, raw_counts) -> float:
-        return self.fk.clearance(list(raw_counts)) if self.active else float("nan")
+        if not self.active:
+            return float("nan")
+        if self.hand_any_roll:
+            return self.fk.clearance(list(raw_counts), hand_any_roll=True)
+        return self.fk.clearance(list(raw_counts))
 
     def clearance_cm(self, raw_counts) -> float:
         return self.clearance_m(raw_counts) * 100.0
@@ -79,7 +92,10 @@ class FloorGuard:
             return float("nan"), float("nan")
         if not hasattr(self.fk, "clearance_parts"):  # an FK that only knows the combined number
             return self.clearance_cm(raw_counts), float("nan")
-        arm, hand = self.fk.clearance_parts(list(raw_counts))
+        if self.hand_any_roll:
+            arm, hand = self.fk.clearance_parts(list(raw_counts), hand_any_roll=True)
+        else:
+            arm, hand = self.fk.clearance_parts(list(raw_counts))
         return arm * 100.0, hand * 100.0
 
     def check(self, raw_counts, reference_cm: float | None = None):
@@ -120,7 +136,13 @@ class FloorGuard:
         return max(values) if values else float("nan")
 
 
-def load_floor_guard(calibration, cache_path=None, model_dir=None, margin_m: float = DEFAULT_MARGIN_M):
+def load_floor_guard(
+    calibration,
+    cache_path=None,
+    model_dir=None,
+    margin_m: float = DEFAULT_MARGIN_M,
+    hand_any_roll: bool = HAND_ANY_ROLL,
+):
     """A guard for a connected robot: the console's FK cache (`robot_console/pose_fk_cache.json`),
     mount.json (sim2rl's integrated model unless `model_dir` says otherwise) and the servos' homing
     offsets and ranges. None when any of it is missing — the caller decides whether that is fatal."""
@@ -144,6 +166,6 @@ def load_floor_guard(calibration, cache_path=None, model_dir=None, margin_m: flo
         fk = pose_fk.PoseFk.load(cache_path, mount, homing, limits, cache_dir=model_dir)
     except Exception:  # noqa: BLE001
         return None
-    guard = FloorGuard(fk, margin_m)
+    guard = FloorGuard(fk, margin_m, hand_any_roll)
     return guard if guard.active else None
 
