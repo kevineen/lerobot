@@ -60,9 +60,12 @@ sys.path.insert(0, str(HAND_TELEOP_DIR))
 
 import mujoco  # noqa: E402
 from mapping import ARM_JOINTS  # noqa: E402  hand_teleop/mapping.py: ["shoulder_pan", ...]
+from retarget import sim2rl_kin  # noqa: E402  the validated model directory (see its DEFAULT_ROBOT_DIR)
 from retarget.units import ArmUnits  # noqa: E402  counts <-> MJCF radians (mount.json joint_map)
 
-DEFAULT_ROBOT_DIR = Path.home() / "robot" / "sim2rl" / "assets" / "robots" / "so102_amazing_hand"
+#: the same directory the console reads: the validated sim2rl ba5b64b copy in robot_console/fk_model/
+#: when it exists (2027-01-01), else sim2rl's HEAD
+DEFAULT_ROBOT_DIR = sim2rl_kin.DEFAULT_ROBOT_DIR
 #: the three joints whose calibrated range may shrink; wrist_roll is searched but never shrunk
 #: (it keeps its full turn), shoulder_pan is verified vertical and excluded from the search.
 SHRINK_JOINTS = ("shoulder_lift", "elbow_flex", "wrist_flex")

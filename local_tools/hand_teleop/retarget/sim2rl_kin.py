@@ -13,7 +13,15 @@ from pathlib import Path
 
 DEFAULT_KIN_DIR = Path.home() / "robot" / "sim2rl" / "src" / "sim2rl" / "kin"
 #: 統合 MJCF (so102 + AmazingHand) と mount.json。環境変数 SIM2RL_ROBOT_DIR で変えられる。
-DEFAULT_ROBOT_DIR = Path.home() / "robot" / "sim2rl" / "assets" / "robots" / "so102_amazing_hand"
+SIM2RL_ROBOT_DIR = Path.home() / "robot" / "sim2rl" / "assets" / "robots" / "so102_amazing_hand"
+#: 実機のツール (コンソール・テレオペ・デモ収集) が使う模型は、**実機で検証済みの sim2rl `ba5b64b`
+#: (2026-12-30 の定規合わせ) を `local_tools/robot_console/fk_model/` に展開してあるときはそれ**。
+#: sim2rl の HEAD は RL 用に取付の向きや raw ↔ model の表を変えていくので、実機の FK と制御に
+#: 無検証の変更が効かないようにする (2027-01-01: 変更の直後にコンソールが古いキャッシュとして
+#: トルク ON を拒否した)。展開: `git -C ~/robot/sim2rl archive ba5b64b assets/robots/so102_amazing_hand
+#: | tar -x -C local_tools/robot_console/fk_model --strip-components=3`
+VALIDATED_ROBOT_DIR = Path(__file__).resolve().parents[2] / "robot_console" / "fk_model"
+DEFAULT_ROBOT_DIR = VALIDATED_ROBOT_DIR if (VALIDATED_ROBOT_DIR / "mount.json").is_file() else SIM2RL_ROBOT_DIR
 
 
 def kin_dir() -> Path:

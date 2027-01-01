@@ -2433,10 +2433,15 @@ def parse_args(argv=None):
     parser.add_argument("--no-camera", action="store_true")
     parser.add_argument("--camera-fps", type=float, default=15.0)
     parser.add_argument("--control-hz", type=float, default=30.0)
+    # 実機で検証済みのモデル (sim2rl ba5b64b を fk_model/ に展開したもの) があればそれを使う。
+    # sim2rl の HEAD は RL 用に取付の向きや表を変えるので、床避けの FK に無検証の変更を効かせない
+    # (2027-01-01)。詳しくは hand_teleop/retarget/sim2rl_kin.py の DEFAULT_ROBOT_DIR。
     parser.add_argument(
         "--model-dir",
         type=Path,
-        default=Path.home() / "robot" / "sim2rl" / "assets" / "robots" / "so102_amazing_hand",
+        default=HERE / "fk_model"
+        if (HERE / "fk_model" / "mount.json").is_file()
+        else Path.home() / "robot" / "sim2rl" / "assets" / "robots" / "so102_amazing_hand",
         help="integrated model directory (mount.json) for the pose readout; the kinematics cache is rebuilt with build_pose_fk_cache.py when the model changes",
     )
     parser.add_argument(

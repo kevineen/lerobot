@@ -19,6 +19,7 @@ cd ~/robot/lerobot-soarm-amazinghand
 | やりたいこと | コマンド / 操作 |
 |---|---|
 | 実機を動かす | 上のコマンド。起動ログに **`floor guard active`** と出ることを確かめる。`--auto-home`・`--max-relative-target` は付けない |
+| FK (床避け) が読むモデル | **実機で検証済みの sim2rl `ba5b64b`** (2026-12-30 の定規合わせ) を `local_tools/robot_console/fk_model/` に展開したもの (2027-01-01 から)。sim2rl の HEAD は RL 用に取付の向きや raw ↔ model の表が変わるので、コンソール・テレオペはそちらを読まない。`fk_model/` が無いと sim2rl を読み、キャッシュと合わなければトルク ON が拒否される。展開し直すとき: `cd ~/robot/lerobot-soarm-amazinghand && mkdir -p local_tools/robot_console/fk_model && git -C ~/robot/sim2rl archive ba5b64b assets/robots/so102_amazing_hand \| tar -x -C local_tools/robot_console/fk_model --strip-components=3` |
 | 画面だけ見る（ハードなし） | `.venv/bin/python local_tools/robot_console/server.py` |
 | PC から画面を開く | 別のターミナルで `ssh -N -L 8791:127.0.0.1:8791 <user>@<pi-ip>` → ブラウザで `http://localhost:8791/` |
 | 終了 | 画面で「折りたたみ位置へ」→ 片手で腕を受けながら「ESTOP」→ 手でゆっくり台へ下ろす。ターミナルは Ctrl-C |
@@ -60,7 +61,7 @@ cd ~/robot/lerobot-soarm-amazinghand
 | 出るもの | 意味 → 対処 |
 |---|---|
 | トルク ON を拒否（範囲の外） | 手でその関節を範囲の内側に置いてから |
-| トルク ON を拒否（床避けの FK が使えない） | FK キャッシュや MJCF が変わった。コンソールを止めて `build_pose_fk_cache.py` を再構築 |
+| トルク ON を拒否（床避けの FK が使えない） | キャッシュ (`pose_fk_cache.json`) が今読んでいるモデルと合わない。`local_tools/robot_console/fk_model/` が無い → 上の「FK が読むモデル」のコマンドで展開してコンソールを再起動。検証済みのモデルを別のコミットに替えたときだけ、コンソールを止めて `build_pose_fk_cache.py` で再構築 (既定で `fk_model/` を読む) |
 | 「通信が途絶しています」→「通信が回復しました」 | バスの一時的な途絶。**自動では再開しない**。トルクは切っていない。腕の状態を見てから「ホームへ移動」かスライダー |
 | 「床避け: …」 | 机に近づく目標を止めている。肩・肘を上へ（1 関節ずつ） |
 | 「wrist_roll の目標 (raw X) は折り返し点 (0/4095) の向こう側にあります」 | 「roll を遠回りで回す」か、手首を 0〜2047 側に置いてからトルク ON |

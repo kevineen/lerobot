@@ -1,9 +1,15 @@
 #!/usr/bin/env python
 """Export the console's kinematics cache (pose_fk_cache.json) from the integrated MJCF.
 
-Needs MuJoCo (the fork's venv); run it after the MJCF or mount.json changes:
+Needs MuJoCo (the fork's venv); run it after the validated MJCF or mount.json changes:
 
     .venv/bin/python local_tools/robot_console/build_pose_fk_cache.py
+
+By default it reads the validated model directory the console uses (sim2rl_kin.DEFAULT_ROBOT_DIR:
+the sim2rl ba5b64b copy in local_tools/robot_console/fk_model/ when it exists, 2027-01-01; else
+sim2rl's HEAD). SIM2RL_ROBOT_DIR overrides it. Rebuilding from an unvalidated model silently changes
+what the floor guard believes about the hand: refit it against the ruler records first
+(local_tools/logs/fk_ruler_*.json, robot_console/README.md "FK の合わせ直し").
 
 The cache holds the five arm joints as the model defines them and, in the wrist-roll body's
 frame, the fingertips with the fingers straight, the convex hull of the hand's mounting plate

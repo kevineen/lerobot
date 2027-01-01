@@ -25,8 +25,11 @@ except ImportError:
 
 from mapping import ARM_JOINTS  # noqa: E402
 from pose_fk import DEFAULT_CACHE, PoseFk, rot_axis  # noqa: E402
+from retarget import sim2rl_kin  # noqa: E402
 
-MODEL_DIR = Path.home() / "robot" / "sim2rl" / "assets" / "robots" / "so102_amazing_hand"
+#: the same directory the console and build_pose_fk_cache.py read (the validated sim2rl ba5b64b
+#: copy in robot_console/fk_model/ when it exists, 2027-01-01; else sim2rl's HEAD)
+MODEL_DIR = sim2rl_kin.robot_dir()
 HAVE_MODEL = (MODEL_DIR / "mount.json").is_file() and DEFAULT_CACHE.is_file()
 
 HOMING = {"shoulder_pan": 1277, "shoulder_lift": 1456, "elbow_flex": -711, "wrist_flex": 961, "wrist_roll": 971}
