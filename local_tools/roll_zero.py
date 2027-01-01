@@ -37,7 +37,13 @@ POSE_FILES = {
     "home": LOCAL_TOOLS_DIR / "config" / "home_pose.json",
     "park": LOCAL_TOOLS_DIR / "config" / "park_pose.json",
 }
+LIMITS_FILE = LOCAL_TOOLS_DIR / "config" / "joint_limits.json"
 ROLL = "wrist_roll"
+#: the roll's calibration range: one full turn, raw = (norm + 100) / 200 * 4095
+ROLL_RANGE = (0, 4095)
+#: how far inside the measured stops the soft limits go (the user's own choice on 2027-01-01: a max of
+#: raw 2977 against the first contact at 3001)
+STOP_MARGIN = 24
 COUNTS = 4096
 DEFAULT_ARM_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B91028541-if00"
 #: the Feetech Homing_Offset register is a 12-bit signed value
@@ -85,6 +91,53 @@ def update_pose_file(path: Path, shift: int, homing: int) -> dict:
         "note": "local_tools/roll_zero.py: the roll's raw counts moved by shift (mod 4096)",
     }
     return entry
+
+
+def raw_to_norm(raw: int) -> float:
+    lo, hi = ROLL_RANGE
+    return (int(raw) - lo) / (hi - lo) * 200.0 - 100.0
+
+
+def norm_to_raw(value: float) -> int:
+    lo, hi = ROLL_RANGE
+    return int(round((float(value) + 100.0) / 200.0 * (hi - lo) + lo)) % COUNTS
+
+
+def protective_limits(left_stop: int, right_stop: int, shift: int) -> dict:
+    """The roll's soft limits `STOP_MARGIN` inside the measured stops, in the new zero: the slider then
+    ends before the wrist mount touches the servo case's stopper on either side."""
+    low, high = shifted(left_stop + STOP_MARGIN, shift), shifted(right_stop - STOP_MARGIN, shift)
+    return {
+        "min": round(raw_to_norm(low), 2),
+        "max": round(raw_to_norm(high), 2),
+        "raw_min": low,
+        "raw_max": high,
+    }
+
+
+def shift_limits_entry(entry: dict, shift: int) -> dict:
+    """An existing soft-limit entry of the roll moved into the new zero (both ends and their raw counts)."""
+    out = dict(entry)
+    for key, raw_key in (("min", "raw_min"), ("max", "raw_max")):
+        raw = entry.get(raw_key)
+        raw = norm_to_raw(entry[key]) if raw is None else int(raw)
+        out[key] = round(raw_to_norm(shifted(raw, shift)), 2)
+        out[raw_key] = shifted(raw, shift)
+    return out
+
+
+def update_limits_file(path: Path, shift: int, entry: dict) -> dict:
+    """Put the roll's entry into `joint_limits.json` (the console's soft limits). Returns the payload to
+    write; the other joints stay as they are."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload.setdefault("limits", {})[ROLL] = entry
+    payload["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    payload["roll_zero_shift"] = {
+        "date": payload["updated"],
+        "shift": int(shift),
+        "note": "local_tools/roll_zero.py",
+    }
+    return payload
 
 
 def describe(shift: int, marks: dict, homing_old: int, homing_new: int) -> None:
@@ -189,10 +242,39 @@ def main(argv=None) -> int:
         if args.right_stop is not None:
             marks["mechanical stop, increasing"] = args.right_stop
         if args.left_reach is not None:
-            marks["furthest point, decreasing"] = args.left_reach
+            marks["mechanical stop, decreasing"] = args.left_reach
         describe(shift, marks, homing_old, homing_new)
+        # the console's soft limits of the roll: 24 counts inside the measured stops when both are known,
+        # else the existing ends moved along
+        stops = (args.left_reach, args.right_stop) if None not in (args.left_reach, args.right_stop) else None
+        limits_entry = None
+        if LIMITS_FILE.is_file():
+            current = json.loads(LIMITS_FILE.read_text(encoding="utf-8")).get("limits", {}).get(ROLL, {})
+            limits_entry = protective_limits(*stops, shift) if stops else shift_limits_entry(current, shift)
+        print(
+            "\nsoft limits of the roll (joint_limits.json): "
+            + (
+                f"min {limits_entry['min']} (raw {limits_entry['raw_min']}), max {limits_entry['max']} "
+                f"(raw {limits_entry['raw_max']})"
+                + (
+                    f"  = the measured stops +-{STOP_MARGIN} counts"
+                    if stops
+                    else "  = the existing ends moved"
+                )
+                if limits_entry is not None
+                else "no joint_limits.json — set them in the console (可動域の数値編集)"
+            )
+        )
+        if not LIMITS_FILE.is_file() and stops:
+            suggested = protective_limits(*stops, shift)
+            print(f"  suggested: min {suggested['min']}, max {suggested['max']}")
         if not args.write:
-            print("\nplan only. Add --write to apply (console stopped, arm folded on the table, torque OFF).")
+            print(
+                "\nplan only. Add --write to apply (console stopped, arm folded on the table, torque OFF): "
+                "servo EEPROM, calibration JSON, pose files"
+                + (", joint_limits.json" if limits_entry is not None else "")
+                + "."
+            )
             return 0
         if input("\n  'YES' と入力すると書き込みます (腕は脱力したまま): ").strip() != "YES":
             print("aborted")
@@ -235,6 +317,13 @@ def main(argv=None) -> int:
                 encoding="utf-8",
             )
             written.append(path.name)
+    if limits_entry is not None:
+        LIMITS_FILE.write_text(
+            json.dumps(update_limits_file(LIMITS_FILE, shift, limits_entry), indent=2, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        written.append(LIMITS_FILE.name)
     print(f"files: {calib_path} (backup {backup}), {', '.join(written)}")
     print(
         "next: start the console, torque ON, 「ホームへ移動」 — the roll goes to its new raw count; "

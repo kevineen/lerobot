@@ -49,6 +49,53 @@ class ShiftTest(unittest.TestCase):
         self.assertFalse(roll_zero.console_running(port=port))  # nothing listens there any more
 
 
+class SoftLimitsTest(unittest.TestCase):
+    def test_protective_limits_sit_the_margin_inside_the_measured_stops(self):
+        # the stops measured on 2027-01-01: first contact at old raw 3001 (increasing), 3337 (decreasing)
+        entry = roll_zero.protective_limits(3337, 3001, 927)
+        self.assertEqual(entry["raw_min"], 3337 + 24 + 927 - 4096)  # 192
+        self.assertEqual(entry["raw_max"], 3001 - 24 + 927)  # 3904
+        self.assertEqual(entry["min"], round(192 / 4095 * 200 - 100, 2))
+        self.assertEqual(entry["max"], round(3904 / 4095 * 200 - 100, 2))
+        home = roll_zero.raw_to_norm(82 + 927)
+        self.assertLess(entry["min"], home)  # the home stays inside
+        self.assertGreater(entry["max"], home)
+
+    def test_an_existing_entry_moves_both_ends(self):
+        entry = {"min": -100.0, "max": 45.4, "raw_min": None, "raw_max": None, "min_captured": True}
+        moved = roll_zero.shift_limits_entry(entry, 927)
+        self.assertEqual((moved["raw_min"], moved["raw_max"]), (927, 3904))
+        self.assertEqual(moved["min"], round(927 / 4095 * 200 - 100, 2))
+        self.assertEqual(moved["max"], round(3904 / 4095 * 200 - 100, 2))
+        self.assertTrue(moved["min_captured"])
+        self.assertEqual(entry["max"], 45.4)  # the input is not changed
+
+    def test_the_limits_file_keeps_the_other_joints(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "joint_limits.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "updated": "x",
+                    "limits": {
+                        "shoulder_pan": {"min": -100.0, "max": 100.0},
+                        "wrist_roll": {"min": -100.0, "max": 45.4},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        payload = roll_zero.update_limits_file(
+            path, 927, {"min": -90.62, "max": 90.62, "raw_min": 192, "raw_max": 3904}
+        )
+        self.assertEqual(payload["limits"]["shoulder_pan"], {"min": -100.0, "max": 100.0})
+        self.assertEqual(payload["limits"]["wrist_roll"]["raw_max"], 3904)
+        self.assertEqual(payload["roll_zero_shift"]["shift"], 927)
+        # the function only returns the payload
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["limits"]["wrist_roll"]["max"], 45.4)
+
+
 class PoseFileTest(unittest.TestCase):
     def test_a_pose_file_moves_its_roll_counts_and_homing(self):
         tmp = tempfile.TemporaryDirectory()
@@ -167,6 +214,19 @@ class MainTest(unittest.TestCase):
             json.dumps({"shoulder_pan": 1995, "wrist_roll": 79, "homing_offsets": {"wrist_roll": 971}}),
             encoding="utf-8",
         )
+        self.limits = self.tmp / "joint_limits.json"
+        self.limits.write_text(
+            json.dumps(
+                {
+                    "updated": "2027-01-01T11:56:51",
+                    "limits": {
+                        "shoulder_pan": {"min": -100.0, "max": 100.0},
+                        "wrist_roll": {"min": -100.0, "max": 45.4},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
         self.bus = FakeBus()
         for name, value in (
             ("calibration_path", lambda calib_id: self.calib_path),
@@ -174,6 +234,7 @@ class MainTest(unittest.TestCase):
             ("open_bus", lambda arm_port: self.bus),
             ("POSE_FILES", {"home": self.home, "park": self.park}),
             ("LOG_DIR", self.tmp / "logs"),
+            ("LIMITS_FILE", self.limits),
         ):
             patcher = mock.patch.object(roll_zero, name, value)
             patcher.start()
@@ -181,6 +242,9 @@ class MainTest(unittest.TestCase):
 
     def files(self):
         return [json.loads(p.read_text(encoding="utf-8")) for p in (self.calib_path, self.home, self.park)]
+
+    def limits_file(self):
+        return json.loads(self.limits.read_text(encoding="utf-8"))
 
     def test_plan_only_touches_nothing(self):
         with mock.patch("builtins.input", side_effect=AssertionError("must not ask")):
@@ -194,7 +258,10 @@ class MainTest(unittest.TestCase):
 
     def test_write_moves_the_servo_and_the_files_together(self):
         with mock.patch("builtins.input", return_value="YES"), mock.patch("sys.stdout"):
-            self.assertEqual(roll_zero.main(["--shift", "1009", "--write"]), 0)
+            code = roll_zero.main(
+                ["--shift", "1009", "--write", "--right-stop", "3001", "--left-reach", "3337"]
+            )
+        self.assertEqual(code, 0)
         self.assertEqual(self.bus.homing, -38)
         self.assertEqual(len(self.bus.writes), 1)
         self.assertEqual(self.bus.read("Present_Position", "wrist_roll", normalize=False), 82 + 1009)
@@ -211,12 +278,24 @@ class MainTest(unittest.TestCase):
         self.assertEqual(
             json.loads(backups[0].read_text(encoding="utf-8"))["wrist_roll"]["homing_offset"], 971
         )
+        # with both stops given the soft limits become the stops minus the margin, in the new zero
+        roll = self.limits_file()["limits"]["wrist_roll"]
+        self.assertEqual((roll["raw_min"], roll["raw_max"]), (3337 + 24 + 1009 - 4096, 3001 - 24 + 1009))
+        self.assertEqual(self.limits_file()["limits"]["shoulder_pan"], {"min": -100.0, "max": 100.0})
+
+    def test_without_the_stops_the_existing_soft_limits_move_along(self):
+        with mock.patch("builtins.input", return_value="YES"), mock.patch("sys.stdout"):
+            self.assertEqual(roll_zero.main(["--shift", "1009", "--write"]), 0)
+        roll = self.limits_file()["limits"]["wrist_roll"]
+        self.assertEqual((roll["raw_min"], roll["raw_max"]), (1009, 2977 + 1009))
+        self.assertEqual(roll["max"], round((2977 + 1009) / 4095 * 200 - 100, 2))
 
     def test_a_running_console_aborts_before_touching_the_servo(self):
         with mock.patch.object(roll_zero, "console_running", lambda: True):
             self.assertEqual(roll_zero.main(["--shift", "1009", "--write"]), 1)
         self.assertFalse(self.bus.connected)
         self.assertEqual(self.files()[0]["wrist_roll"]["homing_offset"], 971)
+        self.assertEqual(self.limits_file()["limits"]["wrist_roll"]["max"], 45.4)
 
     def test_a_pose_file_in_another_zero_frame_aborts(self):
         self.park.write_text(
