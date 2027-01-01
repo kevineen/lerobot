@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1522,6 +1524,96 @@ class DisconnectedConsoleTestCase(ConsoleAppBase):
     async def test_p_gain_change_refused(self):
         resp = await self.client.post("/api/servo", json={"p_gain": {"elbow_flex": 32}})
         self.assertEqual(resp.status, 409)
+
+
+class HandPortLockTestCase(unittest.TestCase):
+    """The hand's port is a second serial port with a 0.5 s timeout. The diagnostics (GET /api/state,
+    twice a second) read it without the arm's `bus_lock`, a failed read pauses the port, and a tick's
+    finger goals do not wait for a slow read. 2027-01-01 06:03–06:12 UTC the read held `bus_lock`:
+    every lost hand answer stalled the control thread 0.5 s (the "カクカク", 83 % of that session in
+    console_ticks_20270101_060318.csv) and the request behind the poll hit the page's 2.5 s limit
+    ("signal is aborted without reason")."""
+
+    class Hand:
+        def __init__(self, sink):
+            self.sink = sink
+            self.arm_lock_held = []
+            self.fail = False
+
+        def _probe(self):
+            self.arm_lock_held.append(self.sink.bus_lock._is_owned())  # the calling thread holds it?
+            if self.fail:
+                raise ConnectionError("no status packet")
+
+        def sync_read_torque_enable(self, ids):
+            self._probe()
+            return {i: 1 for i in ids}
+
+        def sync_read_present_current(self, ids):
+            self._probe()
+            return [0] * len(ids)
+
+    def make_sink(self):
+        sink = server.ConsoleSink.__new__(server.ConsoleSink)
+        sink.bus_lock = threading.RLock()
+        sink.hand_lock = threading.RLock()
+        sink._hand_read_pause = 0.0
+        sink.hand_released = False
+        sink.writes = []
+        sink.robot = SimpleNamespace(
+            bus=SimpleNamespace(sync_read=lambda name, normalize=False: {joint: 1 for joint in ARM_JOINTS}),
+            hand=self.Hand(sink),
+        )
+        sink.robot.move_fingers = lambda curls: sink.writes.append(dict(curls))
+        return sink
+
+    def test_diagnostics_read_the_hand_without_the_arm_lock(self):
+        sink = self.make_sink()
+        arm, hand_flags = sink.current_torque()
+        arm_a, hand_a = sink.current_current()
+        self.assertEqual(sink.robot.hand.arm_lock_held, [False, False])
+        self.assertEqual(set(arm), set(ARM_JOINTS))
+        self.assertEqual(sorted(hand_flags), list(range(1, 9)))
+        self.assertEqual(len(hand_a), 8)
+
+    def test_a_failed_hand_read_pauses_the_port(self):
+        sink = self.make_sink()
+        hand = sink.robot.hand
+        hand.fail = True
+        with self.assertRaises(ConnectionError):
+            sink.current_torque()
+        with self.assertRaises(ConnectionError):  # not asked again: a lost answer costs the full timeout
+            sink.current_current()
+        self.assertEqual(len(hand.arm_lock_held), 1)
+        hand.fail = False
+        sink._hand_read_pause = 0.0
+        arm_a, hand_a = sink.current_current()
+        self.assertEqual(len(hand_a), 8)
+
+    def test_finger_goals_do_not_wait_for_a_slow_read(self):
+        sink = self.make_sink()
+        held = threading.Event()
+        release = threading.Event()
+
+        def slow_read():
+            with sink.hand_lock:
+                held.set()
+                release.wait(2.0)
+
+        reader = threading.Thread(target=slow_read, daemon=True)
+        reader.start()
+        self.assertTrue(held.wait(2.0))
+        curls = {name: 0.0 for name in FINGERS}
+        started = time.monotonic()
+        sent = sink.send_fingers(curls)
+        waited = time.monotonic() - started
+        release.set()
+        reader.join(2.0)
+        self.assertLess(waited, 0.3)  # HAND_WRITE_WAIT_S, not the port's 0.5 s timeout
+        self.assertEqual(sent, curls)
+        self.assertEqual(sink.writes, [])
+        sink.send_fingers(curls)  # the port is free again: the next tick sends
+        self.assertEqual(sink.writes, [curls])
 
 
 if __name__ == "__main__":

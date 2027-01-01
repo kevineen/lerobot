@@ -255,6 +255,15 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.bus_lock = threading.RLock()
+        #: The hand's port has its own lock: it is a second serial port with a 0.5 s timeout
+        #: (so102_amazing_hand.py) and the control thread only needs it for finger goals. Until
+        #: 2027-01-01 the diagnostics read it while holding `bus_lock`: every lost hand answer then
+        #: stalled the control thread 0.5 s (console_ticks_20270101_060318.csv: 1.0 and 1.5 s gaps for
+        #: 83 % of that session — the "カクカク" — and the page gave up waiting: "signal is aborted
+        #: without reason"). Lock order where both are needed: `bus_lock` first, then this one.
+        self.hand_lock = threading.RLock()
+        #: time.monotonic() until which the diagnostics do not touch the hand port (after a failed answer)
+        self._hand_read_pause = 0.0
         #: joints resting outside their calibration range when torque was enabled: they are
         #: held at the raw anti-jump goal and only moved again through the paced raw approach
         self.hold_joints = set()
@@ -328,7 +337,8 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
             self.robot.bus.disable_torque(num_retry=2)
             if not self.hand_released:
                 ids = list(self.HAND_IDS)
-                self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
+                with self.hand_lock:
+                    self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
             self.robot._hand_torque_enabled = False
             self.hold_joints = set()
 
@@ -349,7 +359,8 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
             hand_leftover = []
             if not self.hand_released:
                 ids = list(self.HAND_IDS)
-                hand_flags = self.robot.hand.sync_read_torque_enable(ids)
+                with self.hand_lock:
+                    hand_flags = self.robot.hand.sync_read_torque_enable(ids)
                 if isinstance(hand_flags, dict):
                     hand_leftover = [i for i, v in hand_flags.items() if int(v) != 0]
                 else:
@@ -443,10 +454,11 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
                 logger.warning("holding joints outside the calibrated range: %s", sorted(self.hold_joints))
             if not self.hand_released:
                 ids = list(self.HAND_IDS)
-                hand_present = self.robot.hand.sync_read_present_position(ids)
-                self.robot.hand.sync_write_goal_speed(ids, [self.robot.MaxSpeed] * 8)
-                self.robot.hand.sync_write_goal_position(ids, hand_present)
-                self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(True))
+                with self.hand_lock:
+                    hand_present = self.robot.hand.sync_read_present_position(ids)
+                    self.robot.hand.sync_write_goal_speed(ids, [self.robot.MaxSpeed] * 8)
+                    self.robot.hand.sync_write_goal_position(ids, hand_present)
+                    self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(True))
                 self.robot._hand_torque_enabled = True
             if self.servo_speed_cap is not None:
                 try:
@@ -457,7 +469,8 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
                     self.robot.bus.disable_torque(num_retry=2)
                     if not self.hand_released:
                         ids = list(self.HAND_IDS)
-                        self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
+                        with self.hand_lock:
+                            self.robot.hand.sync_write_torque_enable(ids, self.robot._hand_torque_flags(False))
                         self.robot._hand_torque_enabled = False
                     raise
 
@@ -606,11 +619,36 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
         self.robot.bus.write("Goal_Position", "wrist_roll", raw, normalize=False, num_retry=2)
         return raw
 
+    #: how long the diagnostics leave the hand port alone after a read failed (a lost answer costs the
+    #: port's full 0.5 s timeout; the page polls twice a second)
+    HAND_READ_PAUSE_S = 5.0
+    #: how long a tick's finger goals wait for the hand port when a diagnostic read holds it
+    HAND_WRITE_WAIT_S = 0.02
+
     def send_fingers(self, curls):
         if self.hand_released:
             return {name: float(curls[name]) for name in FINGERS}  # nothing sent: the bus belongs to the recording tool
-        with self.bus_lock:
+        # The arm's lock is not taken: finger goals are the control thread's only hand-port access.
+        # A diagnostic read waiting out a lost answer (0.5 s) must not hold the tick: skip this
+        # tick's write, the servos keep their goal and the next tick sends again.
+        if not self.hand_lock.acquire(timeout=self.HAND_WRITE_WAIT_S):
+            return {name: float(curls[name]) for name in FINGERS}
+        try:
             return super().send_fingers(curls)
+        finally:
+            self.hand_lock.release()
+
+    def _read_hand(self, read):
+        """One hand-port read for the diagnostics, under `hand_lock` only. Raises ConnectionError while
+        the port is paused after a failed answer, and starts that pause when the read fails."""
+        if time.monotonic() < self._hand_read_pause:
+            raise ConnectionError("hand port: skipped, the last read got no answer")
+        with self.hand_lock:
+            try:
+                return read()
+            except Exception:
+                self._hand_read_pause = time.monotonic() + self.HAND_READ_PAUSE_S
+                raise
 
     def disconnect(self) -> None:
         """Release the arm's port. With `--release-hand` the hand port is not ours to touch:
@@ -708,8 +746,8 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
         the truth the UI can be checked against, not the internal flag."""
         with self.bus_lock:
             arm = self.robot.bus.sync_read("Torque_Enable", normalize=False)
-            ids = list(self.HAND_IDS)
-            hand = self.robot.hand.sync_read_torque_enable(ids)
+        ids = list(self.HAND_IDS)
+        hand = self._read_hand(lambda: self.robot.hand.sync_read_torque_enable(ids))
         if isinstance(hand, dict):
             hand_map = {int(k): int(v) for k, v in hand.items()}
         else:
@@ -722,12 +760,12 @@ class ConsoleSink(hand_teleop_robot_io.ForkSink):
         arm's come through the lerobot bus with normalize=False — same LSBs."""
         with self.bus_lock:
             raw_arm = self.robot.bus.sync_read("Present_Current", normalize=False)
-            if self.hand_released:
-                raw_hand = {}
-                ids = []
-            else:
-                ids = list(self.HAND_IDS)
-                raw_hand = self.robot.hand.sync_read_present_current(ids)
+        if self.hand_released:
+            raw_hand = {}
+            ids = []
+        else:
+            ids = list(self.HAND_IDS)
+            raw_hand = self._read_hand(lambda: self.robot.hand.sync_read_present_current(ids))
 
         def to_a(raw_map):
             return {name: round(abs(int(v)) * self.CURRENT_UNIT_A, 1) for name, v in raw_map.items()}
